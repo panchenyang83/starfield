@@ -1,6 +1,6 @@
 import {SPACE_TYPES,escapeText,documentHtml,spaceNodes} from './space-model.js';
 
-export function createSpaceUI({account,notify,enterMap,leaveMap,legacyHtml,login}){
+export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legacyHtml,login}){
   const stage=document.createElement('section');stage.id='spaceStage';stage.hidden=true;stage.setAttribute('aria-label','当前空间');document.body.append(stage);
   let current=null,epoch=0,dirty=false,busy=false,previousHash='',disposed=()=>{},sessionOwner=null;
   let initialHash=location.hash;
@@ -9,6 +9,11 @@ export function createSpaceUI({account,notify,enterMap,leaveMap,legacyHtml,login
   const button=(label,fn,cls='sp-button')=>{const e=node('button',label,cls);e.type='button';e.addEventListener('click',()=>Promise.resolve(fn()).catch(error=>notify(error.message)));return e;};
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   async function api(path,options={}){
+    if(path.startsWith('/spaces/')&&(!options.method||options.method==='GET')){
+      const space=path.startsWith('/spaces/root/')?demoSpaces?.root(decodeURIComponent(path.slice(13))):demoSpaces?.get(path.slice(8));
+      if(space)return {space};
+      if(path.startsWith('/spaces/d-'))throw new Error('这个示例空间不存在，请返回星海重新选择。');
+    }
     let result;
     for(let i=0;i<3;i++){
       try{result=await account.request(path,options);return result;}
@@ -28,6 +33,7 @@ export function createSpaceUI({account,notify,enterMap,leaveMap,legacyHtml,login
     }catch(error){notify(error.message);}
   }
   async function openLegacy(n,c){
+    if(c?.spaceId){go(c.spaceId);return;}
     if(n.id.startsWith('user-')){
       try{const {space}=await api(`/spaces/root/${encodeURIComponent(n.id)}`);const match=space.children.find(s=>s.legacyId===c.id&&s.kind==='legacy');
         if(match){go(match.id);return;}go(space.id);return;
@@ -47,7 +53,7 @@ export function createSpaceUI({account,notify,enterMap,leaveMap,legacyHtml,login
     const up=space.ancestors.at(-1);if(up)crumb.append(button('↑ 上一级',()=>go(up.id)));
     for(const ancestor of space.ancestors){crumb.append(button(ancestor.title,()=>go(ancestor.id),'sp-crumb'),node('span','/'));}
     crumb.append(node('strong',space.title));top.append(crumb);
-    top.append(node('span',space.visibility==='private'?'◌ 私有':'◉ 公开','sp-access'));
+    top.append(node('span',space.demo?'示例星系 · 只读':space.visibility==='private'?'◌ 私有':'◉ 公开','sp-access'));
     if(space.ancestors.some(a=>a.visibility==='private')&&space.visibility==='public')top.append(node('span','上级私有，仅自己可见','sp-access'));
     if(space.own)top.append(button('空间设置',()=>settings(space)));
     stage.append(top);
@@ -88,7 +94,7 @@ export function createSpaceUI({account,notify,enterMap,leaveMap,legacyHtml,login
     });
   }
   async function route(){
-    const match=location.hash.match(/^#space\/(s-[a-f0-9]{32})$/);
+    const match=location.hash.match(/^#space\/(s-[a-f0-9]{32}|d-[a-z0-9-]+--[a-z0-9-]+)$/);
     if(location.hash!==previousHash&&!canLeave()){history.replaceState(null,'',previousHash||location.pathname+location.search);return;}
     previousHash=location.hash;dirty=false;
     disposed();disposed=()=>{};const generation=++epoch;
@@ -102,18 +108,20 @@ export function createSpaceUI({account,notify,enterMap,leaveMap,legacyHtml,login
       else if(space.kind==='writing')renderWriting(space);
       else if(space.kind==='drawing')await renderDrawing(space,generation);
       else if(space.kind==='html')renderHTML(space);
-      else if(space.kind==='book'){const f=frame();f.src=`/api/files/${space.payload.fileId}`;stage.append(f);}
+      else if(space.kind==='book'){const f=frame();if(space.payload.html)f.srcdoc=space.payload.html;else f.src=`/api/files/${space.payload.fileId}`;stage.append(f);}
       else {const f=frame();f.srcdoc=legacyHtml({name:space.title,owner:'星屿用户',bio:''},space.payload);stage.append(f);}
     }catch(error){if(generation!==epoch)return;current=null;stage.replaceChildren();const box=node('div',undefined,'sp-loading');box.append(node('h2','暂时无法进入'),node('p',error.message),button('重试',route),button('返回星海',world),button('账号登录',()=>login()));stage.append(box);}
   }
   function renderGalaxy(space){
     stage.className='sp-galaxy';enterMap(spaceNodes(space.children),space.id);
     const info=node('aside',undefined,'sp-galaxy-info');info.append(node('div','A UNIVERSE WITHIN','sp-eyebrow'),node('h1',space.title),node('p',`${space.children.length} 处可见空间 · 拖动旋转，点击星星进入`));
+    if(space.description)info.append(node('p',space.description,'sp-world-description'));
+    if(space.demo)info.append(node('p','从书房读一页笔记，看看画稿，或沿星光再向里走一层。','sp-world-invitation'));
     if(space.own)info.append(button('＋ 创建子空间',showCreate,'sp-primary'));
     if(!space.children.length)info.append(node('p',space.own?'这片星海还是空的。先放下一间书房、一张画布，或另一层宇宙。':'这里暂时没有公开的子空间。','sp-empty'));
     stage.append(info);
     const list=node('nav',undefined,'sp-space-list');list.setAttribute('aria-label','当前层子空间');
-    for(const child of space.children){const t=SPACE_TYPES[child.kind];list.append(button(`${t?.icon||'▧'} ${child.title} · ${child.visibility==='private'?'私有':'公开'}`,()=>go(child.id),'sp-space-chip'));}stage.append(list);
+    for(const child of space.children){const t=SPACE_TYPES[child.kind];const chip=button('',()=>go(child.id),'sp-space-chip');chip.append(node('span',t?.icon||'▧','sp-chip-icon'),node('strong',child.title),node('small',child.description||`${t?.name||'空间'} · ${child.visibility==='private'?'私有':'公开'}`));list.append(chip);}stage.append(list);
   }
   function renderStudy(space){
     stage.className='sp-study';const main=node('main',undefined,'sp-library');
@@ -171,7 +179,7 @@ export function createSpaceUI({account,notify,enterMap,leaveMap,legacyHtml,login
   async function renderDrawing(space,generation){
     stage.className='sp-drawing';const wrap=node('div',undefined,'sp-drawing-wrap'),tools=node('div',undefined,'sp-tools'),status=node('span','画布就绪','sp-save-state'),canvas=document.createElement('canvas');canvas.width=1600;canvas.height=1000;canvas.className='sp-canvas';canvas.setAttribute('aria-label','绘画画布');
     const ctx=canvas.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);
-    let loaded=!space.payload.fileId,down=false,erasing=false,history=[],redo=[],last=null;
+    let loaded=!space.payload.fileId&&!space.payload.svg,down=false,erasing=false,history=[],redo=[],last=null;
     const color=document.createElement('input');color.type='color';color.value='#304854';color.setAttribute('aria-label','画笔颜色');const width=document.createElement('input');width.type='range';width.min='1';width.max='70';width.value='5';width.setAttribute('aria-label','画笔粗细');
     function snapshot(){history.push(canvas.toDataURL('image/png'));if(history.length>16)history.shift();redo=[];}
     async function restore(value){const image=new Image();await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=reject;image.src=value;});ctx.clearRect(0,0,1600,1000);ctx.drawImage(image,0,0,1600,1000);}
@@ -187,7 +195,7 @@ export function createSpaceUI({account,notify,enterMap,leaveMap,legacyHtml,login
       for(const event of ['pointerup','pointercancel','lostpointercapture'])canvas.addEventListener(event,()=>down=false);
     }
     tools.append(button('导出 PNG',exportPNG),status);wrap.append(tools,canvas);stage.append(wrap);
-    if(space.payload.fileId){status.textContent='正在读取画稿…';try{await restore(`/api/files/${space.payload.fileId}`);if(epoch===generation){loaded=true;status.textContent=space.own?'已保存':'只读画稿';}}catch{status.textContent='画稿加载失败，请重新进入，避免覆盖原画稿。';}}
+    if(space.payload.fileId||space.payload.svg){status.textContent='正在读取画稿…';try{await restore(space.payload.svg?`data:image/svg+xml;charset=utf-8,${encodeURIComponent(space.payload.svg)}`:`/api/files/${space.payload.fileId}`);if(epoch===generation){loaded=true;status.textContent=space.demo?'虚构示例画稿 · 可导出':space.own?'已保存':'只读画稿';}}catch{status.textContent='画稿加载失败，请重新进入，避免覆盖原画稿。';}}
   }
   async function upload(file,space,access,status){
     if(!account.user||account.user.id!==space.owner_id)throw new Error('请使用空间所属账号登录后上传。');

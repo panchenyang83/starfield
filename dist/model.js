@@ -1,4 +1,5 @@
 // All profiles below are fictional sample content. Positions stay stable across visits.
+import {demoRoomLabels} from './demo-spaces.js';
 export const clusters = [
   { id: 'math', name: '数学与秩序', en: 'MATHEMATICS', color: '#99caff', position: [-23, 8, -9], description: '从一个漂亮的问题，走向更辽阔的秩序。' },
   { id: 'art', name: '视觉与创作', en: 'ART & IMAGE', color: '#d4adff', position: [-10, -14, 13], description: '让想象留下形状，让日常重新被看见。' },
@@ -89,13 +90,13 @@ export const demoNodes = clusters.flatMap((cluster, clusterIndex) => profiles[cl
   return {
     id, name, owner, bio, cluster: cluster.id, tags, position, color: cluster.color,
     ...(index === 0 ? { featured: true } : {}),
-    children: titles.map((title, childIndex) => ({
+    children: demoRoomLabels({cluster:cluster.id,owner}).map((title, childIndex) => ({
       id: `${id}-space-${childIndex + 1}`,
       title,
-      description: childIndex === 0
-        ? `${owner}的${tags[0]}小展厅，从「${title}」开始探索。`
-        : `${title}：${owner}留下的过程、片段与仍在生长的想法。`,
-      template: childIndex > 0 && childIndex === titles.length - 1 ? 'journal' : templates[cluster.id],
+      description: ['三本可读的主题笔记','一份完整的创作手记','一张可以打开的示例画稿','另一层可以进入的星系'][childIndex],
+      template: ['journal','journal','gallery','math'][childIndex],
+      kind: ['study','writing','drawing','galaxy'][childIndex],
+      spaceId: `d-${id}--${['library','journal','drawing','inner'][childIndex]}`,
     })),
   };
 }));

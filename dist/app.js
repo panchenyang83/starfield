@@ -2,6 +2,7 @@ import { clusters, demoNodes, relatedNodes, filterNodes, createPersonalNode, val
 import { createUniverse } from './scene.js';
 import { AccountClient, mergeNodes, legacyImportCandidate, validateCredentials } from './account.js';
 import { createSpaceUI } from './spaces.js';
+import { createDemoSpaces } from './demo-spaces.js';
 
 const $ = id => document.getElementById(id);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -9,6 +10,7 @@ const STORE = 'xingyu.personal.v1';
 let personal = null, legacyPersonal = null, publicNodes = [], universe = null, selected = null, cluster = 'all', autoRotate = !reduced;
 let editorMode = 'create', template = 'journal', importedHtml = '', importedName = '', toastTimer, fileGeneration = 0;
 const account = new AccountClient();
+const demoSpaces=createDemoSpaces(demoNodes);
 let spacesUI=null,worldView=null;
 const mapViews=new Map();
 let accountReady=false, accountBusy=false, authMode='login', afterAuthAction=null, publicGeneration=0, spaceGeneration=0;
@@ -77,9 +79,10 @@ function renderDetail() {
   const head = text('div','','person-head'), title = text('div','','person-title'); title.append(text('h2',n.name),text('small',`@ ${n.owner}`)); head.append(text('div',n.owner.slice(0,1),'person-avatar'),title); box.append(head,text('p',n.bio,'node-bio'));
   const tags = text('div','','tags'); n.tags.forEach(t=>tags.append(button(`# ${t}`,'tag',()=>{$('search').value=t;cluster='all';applyFilters();$('search').focus();}))); box.append(tags);
   box.append(text('div','','detail-divider'));
-  const spaces=text('section','','spaces-section'), heading=text('div','星系里的空间','minor-heading'); heading.append(text('small',`${String(n.children.length).padStart(2,'0')} SPACES`)); spaces.append(heading);
-  if(!example)spaces.append(button('✧ 全页进入星系 · 书房 / 文案 / 绘画','visit-button',()=>spacesUI.openRoot(n)));
-  n.children.forEach(c=>{ const el=button('','space-item',()=>visitSpace(n,c)); el.append(text('span',({math:'∑',gallery:'◇',music:'♪',journal:'✧'})[c.template]||'✧','space-symbol'),text('span',c.title),text('small','↗')); spaces.append(el); });
+  const spaces=text('section','','spaces-section'), heading=text('div',example?'这片星系的入口':'星系里的空间','minor-heading'); heading.append(text('small',`${String(n.children.length).padStart(2,'0')} SPACES`)); spaces.append(heading);
+  const enter=button('','visit-button enter-universe',()=>spacesUI.openRoot(n));enter.append(text('span','✧ 全局进入星系'),text('span','↗'));spaces.append(enter);
+  if(example)spaces.append(text('p','可进入书房、手记、画稿与下一层星系。虚构示例，只读体验。','universe-entry-note'));
+  n.children.forEach(c=>{ const el=button('','space-item',()=>visitSpace(n,c)); el.append(text('span',({study:'▤',writing:'✎',drawing:'◈',galaxy:'✧'})[c.kind]||({math:'∑',gallery:'◇',music:'♪',journal:'✧'})[c.template]||'✧','space-symbol'),text('span',c.title),text('small','↗')); spaces.append(el); });
   box.append(spaces);
   if(own){const actions=text('div','','own-actions');actions.append(button('编辑星系','',()=>openEditor('edit')),button('＋ 添加子节点','',()=>openEditor('child')));box.append(actions);}
   box.append(text('div','','detail-divider'));
@@ -343,6 +346,7 @@ function renderFallback(list){const box=$('fallbackNodes');box.replaceChildren()
 try{universe=createUniverse($('universe'),{nodes,clusters,onSelect:n=>spacesUI?.galaxy?spacesUI.go(n.id):selectNode(n),onHover:(n,p)=>{const box=$('hoverCard');box.hidden=!n||Boolean(spacesUI?.active);if(n){box.replaceChildren(text('span',n.name),text('small',`${n.owner} · 点击进入星系`));box.style.left=`${Math.min(p.x+18,innerWidth-210)}px`;box.style.top=`${Math.min(p.y+18,innerHeight-100)}px`;}}});updateRotation();}
 catch(err){console.error('Starfield scene unavailable',err);$('fallback').hidden=false;renderFallback(nodes);}
 renderClusters();selectNode(demoNodes.find(n=>n.featured)||demoNodes[0],false);applyFilters();
-spacesUI=createSpaceUI({account,notify,legacyHtml:templateHtml,login:()=>openAccount(),enterMap:(list,id)=>{if(!worldView)worldView=universe?.getView();if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=id;universe?.setNodes(list);universe?.setFilter(null);if(mapViews.has(id))universe?.setView(mapViews.get(id));else universe?.reset();},leaveMap:()=>{if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=null;universe?.setNodes(nodes);applyFilters();if(worldView){universe?.setView(worldView);worldView=null;}}});
+spacesUI=createSpaceUI({account,notify,demoSpaces,legacyHtml:templateHtml,login:()=>openAccount(),enterMap:(list,id)=>{if(!worldView)worldView=universe?.getView();if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=id;universe?.setNodes(list);universe?.setFilter(null);if(mapViews.has(id))universe?.setView(mapViews.get(id));else universe?.reset();},leaveMap:()=>{if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=null;universe?.setNodes(nodes);applyFilters();if(worldView){universe?.setView(worldView);worldView=null;}}});
+if(location.hash.startsWith('#space/d-'))spacesUI.ready();
 renderAccount();connectAccounts();loadPublicNodes();
 window.addEventListener('pagehide',e=>{if(!e.persisted)universe?.dispose();});

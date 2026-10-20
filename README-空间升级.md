@@ -4,17 +4,23 @@
 
 ## 安装
 
-上传 `starfield-spaces-v2.tar.gz` 到服务器 `/root/`，逐条执行：
+上传 `starfield-universes.tar.gz` 到服务器 `/root/`，逐条执行：
 
 ```bash
 mkdir -p /root/starfield-spaces
-tar -xzf /root/starfield-spaces-v2.tar.gz -C /root/starfield-spaces
+tar -xzf /root/starfield-universes.tar.gz -C /root/starfield-spaces
 sudo bash /root/starfield-spaces/deploy/install.sh
 ```
 
 脚本会短暂停止星屿账号服务，备份数据库、网页和已上传的笔记文件，再安装新版本。旧笔记项目 `notes.wmmath.xin` 的配置不在修改范围内。安装后打开网站，按 **Ctrl + F5** 刷新。
 
-## 本次两点调整
+## 全部星系入口升级
+
+55 个虚构示例星系现在都有「全局进入星系」按钮，内部包含书房、文案、画稿和下一层星系。示例书房里有可读笔记，画稿是可查看与导出的 SVG 构图。每个空间均有独立地址，顶部路径可以返回任意上级。数学笔记按人物主题编写，其他主题包含观察练习、声音记录、工具设计与文学手记。示例仅供阅读，不会创建伪造账号或写入数据库。
+
+本版不改变真实用户的笔记和空间，不修改现有权限；新建空间仍按原流程创建。无需登录也能探索示例。
+
+## 此前两点调整
 
 - 去掉重复的“进入这片小宇宙”按钮，保留“全页进入星系”。
 - 创建子空间时新增“自定义 HTML”，选择文件后直接创建页面；进入后也能替换文件。最大 50 MiB，沿用续传、公开/私有和隔离展示。
