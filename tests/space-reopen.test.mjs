@@ -1,0 +1,24 @@
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+const source=readFileSync(new URL('../dist/app.js',import.meta.url),'utf8');
+const openFunction=source.slice(source.indexOf('function openSpace('),source.indexOf('function updateTemplates('));
+test('reopening a space mounts a fresh isolated browsing context after the dialog becomes visible',()=>{
+  const dialog={open:false,showModal(){this.open=true;}};
+  const elements={spaceDialog:dialog,spaceBreadcrumb:{},spaceMode:{}};
+  const frame=()=>({sandbox:'',srcdoc:'',cloneNode(){return frame();},replaceWith(next){assert.equal(dialog.open,true);elements.spaceFrame=next;}});
+  elements.spaceFrame=frame();
+  const context=vm.createContext({$:id=>elements[id],universe:null,templateHtml:()=>'<h1>template</h1>'});
+  vm.runInContext(openFunction,context);
+  const node={id:'test',name:'星系'}, child={title:'空间',html:'<h1>内容</h1>'};
+  const initial=elements.spaceFrame;
+  context.openSpace(node,child);
+  const first=elements.spaceFrame;
+  assert.notEqual(first,initial,'first open must mount in a visible dialog');
+  dialog.open=false;
+  context.openSpace(node,child);
+  assert.notEqual(elements.spaceFrame,first,'do not reuse the hidden iframe rendering surface');
+  assert.equal(elements.spaceFrame.srcdoc,child.html);
+  assert.equal(elements.spaceFrame.sandbox,'');
+});

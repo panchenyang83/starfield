@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#050810">
+  <meta name="description" content="星屿，一个由兴趣连接的三维星群社区。在星海中发现想法，走进彼此的小宇宙。">
+  <title>星屿 Starfield · 每个想法，都有引力</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
+</head>
+<body>
+  <div id="universe" aria-label="三维社区星图，拖动旋转，滚轮缩放"></div>
+  <div class="vignette" aria-hidden="true"></div>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="星屿首页"><span class="brand-star">✧</span><span>星屿<span class="brand-en">STARFIELD</span></span></a>
+    <nav class="main-nav" aria-label="主导航"><button id="exploreNav" class="nav-item active">探索星海</button><button id="myNav" class="nav-item">我的星系<span class="nav-dot"></span></button></nav>
+    <div class="header-actions"><div class="search-wrap"><span class="search-icon" aria-hidden="true"></span><input id="search" type="search" placeholder="寻找星星、兴趣或某个人" aria-label="搜索节点" autocomplete="off"><kbd>/</kbd><div id="searchResults" class="search-results" hidden></div></div><button id="createBtn" class="create-button" aria-label="点亮或编辑我的星系"><span>＋</span> 点亮星系</button><button id="accountBtn" class="account-button" aria-label="注册或登录账号"><span class="account-orb" aria-hidden="true">◉</span><span id="accountLabel">登录 / 注册</span></button></div>
+  </header>
+  <main>
+    <aside class="left-rail">
+      <section class="intro"><div class="eyebrow"><span></span> A UNIVERSE OF MINDS</div><h1>每个想法，<br>都有<span>引力。</span></h1><p>在浩瀚星海里，<br>找到与你共振的小宇宙。</p></section>
+      <section class="community-index" aria-labelledby="communityTitle"><div class="section-caption"><h2 id="communityTitle">发现星团</h2><span>CONSTELLATIONS</span></div><div id="clusterList"></div><p class="index-note">由共同的兴趣，自然相聚</p></section>
+      <button id="wanderBtn" class="wander" aria-label="随引力漫游，发现另一个星系"><span class="wander-icon">↗</span><span>随引力漫游<small>下一颗星，也许刚好懂你</small></span><span class="wander-arrow">→</span></button>
+    </aside>
+    <div class="map-caption"><span id="viewLabel">全域星图</span><span class="caption-line"></span><span id="viewEnglish">THE OBSERVABLE UNIVERSE</span></div>
+    <aside id="detailPanel" class="detail-panel" aria-label="星系详情"></aside>
+    <div id="hoverCard" class="hover-card" hidden></div>
+    <div id="fallback" class="fallback" hidden><h2>此设备暂时无法显示三维星空</h2><p>你仍然可以搜索、筛选和打开下方的节点空间。</p><div id="fallbackNodes"></div></div>
+  </main>
+  <footer class="bottom-bar"><div class="universe-status"><span class="status-light"></span><span><b id="nodeCount">—</b> 个星系<span class="status-separator">·</span><b>5</b> 个兴趣星团</span><small id="cloudStatus">正在连接公共星海 · 示例节点可自由探索</small></div><div class="map-controls" aria-label="星图控制"><button id="rotateBtn" class="control active" aria-label="暂停自动旋转" title="暂停自动旋转"><span>◌</span><span class="control-text">自动巡航</span></button><i></i><button id="zoomOut" class="control symbol" aria-label="缩小" title="缩小">−</button><button id="zoomIn" class="control symbol" aria-label="放大" title="放大">＋</button><i></i><button id="resetBtn" class="control" title="返回全域星图"><span>⌖</span><span class="control-text">全域视角</span></button></div><div class="gesture-guide"><span>拖动旋转</span><span class="tiny-dot">·</span><span>滚轮缩放</span><span class="tiny-dot">·</span><span>点击探索</span></div></footer>
+  <div class="map-crosshair" aria-hidden="true"><span></span><i></i><b>Y</b><em>X</em></div>
+  <dialog id="editorDialog" class="editor-dialog" aria-labelledby="editorTitle"><form id="editorForm"><div class="dialog-heading"><div><div class="eyebrow">YOUR OWN LITTLE UNIVERSE</div><h2 id="editorTitle">点亮你的星系</h2></div><button class="icon-button close-editor" type="button" aria-label="关闭编辑">×</button></div><p id="editorIntro" class="dialog-intro">给想法一个坐标，让同频的人找到你。</p><label class="field">星系名称<input id="constellationName" required maxlength="30" placeholder="例如：凌晨两点的数学书房"></label><label class="field">一句介绍<textarea id="nodeBio" maxlength="160" rows="2" placeholder="这里住着什么样的想法？"></textarea></label><label id="tagsField" class="field">兴趣标签<span class="field-hint">用逗号分隔，最多 6 个</span><input id="nodeTags" maxlength="90" placeholder="数学，几何，艺术"></label><div class="field">空间外观<div class="template-grid" id="templateGrid"><button type="button" data-template="journal" class="template selected"><span>✎</span>窗边手记</button><button type="button" data-template="math" class="template"><span>∑</span>数学书房</button><button type="button" data-template="gallery" class="template"><span>▧</span>私人展厅</button><button type="button" data-template="music" class="template"><span>♫</span>声音收藏</button></div></div><div class="upload-area"><label for="htmlFile"><span class="upload-symbol">↥</span><strong>导入自己的 HTML 空间</strong><small>选择 .html 文件 · 最大 2 MB</small></label><input id="htmlFile" type="file" accept=".html,.htm,text/html"><div id="fileStatus" class="file-status" aria-live="polite"></div><button type="button" id="clearFile" hidden>移除文件，使用模板</button><p>支持自带样式的单文件页面；图片可用完整链接或内嵌素材。脚本和相对路径资源不会运行。</p></div><p id="formError" class="form-error" role="alert"></p><div class="editor-recovery"><button type="button" id="reauthEditor" class="text-button" hidden>重新登录，保留当前草稿</button><button type="button" id="reloadEditor" class="text-button" hidden>放弃草稿并加载服务器最新内容</button></div><div class="dialog-bottom"><span>保存到账号 · 所有访客可见</span><button class="primary-button" id="saveNode" type="submit">点亮星系 <span>✧</span></button></div></form></dialog>
+  <dialog id="accountDialog" class="editor-dialog account-dialog" aria-labelledby="accountTitle">
+    <div class="dialog-heading"><div><div class="eyebrow">A COORDINATE THAT BELONGS TO YOU</div><h2 id="accountTitle">在星海，留下坐标</h2></div><button id="closeAccount" class="icon-button" type="button" aria-label="关闭账号窗口">×</button></div>
+    <p id="accountIntro" class="dialog-intro">注册一个账号，让你的星系在不同设备之间相遇。</p>
+    <p id="accountError" class="form-error" role="alert"></p><button id="retryAccount" type="button" class="text-button" hidden>重新连接账号服务</button>
+    <section id="accountSignedOut">
+      <div class="account-tabs" aria-label="账号操作"><button type="button" id="loginTab" class="selected" aria-pressed="true">登录</button><button type="button" id="registerTab" aria-pressed="false">注册新账号</button></div>
+      <form id="accountForm">
+        <label class="field">用户名<input id="accountUsername" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required minlength="3" maxlength="24" pattern="[A-Za-z0-9_]{3,24}" placeholder="3–24 位英文字母、数字或下划线"></label>
+        <label class="field">密码<input id="accountPassword" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="请输入密码"></label>
+        <label id="confirmPasswordField" class="field" hidden>再次输入密码<input id="accountConfirm" name="confirmPassword" type="password" autocomplete="new-password" maxlength="256"></label>
+        <p id="registrationNote" class="account-note" hidden>密码需 10–128 个字符。第一版暂不支持找回密码，请妥善保存。注册后可创建一个公开星系。</p>
+        <button id="authSubmit" class="primary-button account-submit" type="submit">登录，回到我的星系 <span>↗</span></button>
+      </form>
+    </section>
+    <section id="accountSignedIn" hidden>
+      <div class="account-identity"><span class="account-orb">✧</span><div><strong id="signedInUsername"></strong><small>星海中的唯一坐标</small></div><span class="account-online">已登录</span></div>
+      <p id="accountNodeStatus" class="account-note"></p><button type="button" id="accountMyNode" class="visit-button">前往我的星系 <span>↗</span></button>
+      <section id="legacyImport" class="legacy-import" hidden><h3>找到了这台浏览器里的旧星系</h3><p id="legacyDescription"></p><p>导入后，星系、子节点和 HTML 内容都会公开展示。原始浏览器内容会保留。</p><label class="confirm-public"><input id="confirmPublicImport" type="checkbox">我确认将这份旧星系上传，并向所有访客公开</label><button type="button" id="importLegacyBtn" class="primary-button" disabled>导入并公开旧星系</button></section>
+      <div class="account-actions"><button type="button" id="showPassword" class="text-button">修改密码</button><button type="button" id="logoutBtn" class="text-button">退出账号</button></div>
+      <form id="passwordForm" hidden>
+        <label class="field">当前密码<input id="currentPassword" name="currentPassword" type="password" autocomplete="current-password" required maxlength="256"></label>
+        <label class="field">新密码<input id="newPassword" name="newPassword" type="password" autocomplete="new-password" required maxlength="256" placeholder="10–128 个字符"></label>
+        <label class="field">再次输入新密码<input id="confirmNewPassword" name="confirmNewPassword" type="password" autocomplete="new-password" required maxlength="256"></label>
+        <p class="account-note">修改成功后，其他设备会退出登录。暂不支持找回密码，请妥善保存。</p><button id="passwordSubmit" type="submit" class="primary-button account-submit">保存新密码</button>
+      </form>
+    </section>
+  </dialog>
+  <dialog id="spaceDialog" class="space-dialog" aria-labelledby="spaceBreadcrumb"><div class="space-toolbar"><div><span class="space-orb">✧</span><span id="spaceBreadcrumb"></span><span class="space-label">独立空间</span></div><button class="icon-button" id="closeSpace" aria-label="关闭空间">×</button></div><iframe id="spaceFrame" title="节点的自定义空间" sandbox="" referrerpolicy="no-referrer"></iframe><div class="space-footer"><span>每个人，都可以拥有自己的宇宙。</span><span id="spaceMode">星屿空间</span></div></dialog>
+  <div id="toast" role="status" class="toast" hidden></div>
+  <script type="module" src="./app.js"></script>
+  <link rel="stylesheet" href="./space-ui.css">
+</body>
+</html>
