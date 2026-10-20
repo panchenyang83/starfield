@@ -114,14 +114,22 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
   }
   function renderGalaxy(space){
     stage.className='sp-galaxy';enterMap(spaceNodes(space.children),space.id);
-    const info=node('aside',undefined,'sp-galaxy-info');info.append(node('div','A UNIVERSE WITHIN','sp-eyebrow'),node('h1',space.title),node('p',`${space.children.length} 处可见空间 · 拖动旋转，点击星星进入`));
+    const info=node('aside',undefined,'sp-galaxy-info');info.setAttribute('aria-labelledby','spGalaxyTitle');
+    info.append(node('div','当前星系','panel-eyebrow'));
+    const heading=node('div',undefined,'sp-galaxy-heading'),orb=node('span','✧','person-avatar'),title=node('h1',space.title);orb.setAttribute('aria-hidden','true');title.id='spGalaxyTitle';heading.append(orb,title);info.append(heading);
     if(space.description)info.append(node('p',space.description,'sp-world-description'));
-    if(space.demo)info.append(node('p','从书房读一页笔记，看看画稿，或沿星光再向里走一层。','sp-world-invitation'));
+    info.append(node('p','拖动旋转 · 滚轮缩放 · 点击星星进入','sp-galaxy-guide'));
     if(space.own)info.append(button('＋ 创建子空间',showCreate,'sp-primary'));
-    if(!space.children.length)info.append(node('p',space.own?'这片星海还是空的。先放下一间书房、一张画布，或另一层宇宙。':'这里暂时没有公开的子空间。','sp-empty'));
-    stage.append(info);
+    info.append(node('div',undefined,'detail-divider'));
+    const section=node('div','当前层空间','minor-heading');section.append(node('small',`${space.children.length} 处`));info.append(section);
     const list=node('nav',undefined,'sp-space-list');list.setAttribute('aria-label','当前层子空间');
-    for(const child of space.children){const t=SPACE_TYPES[child.kind];const chip=button('',()=>go(child.id),'sp-space-chip');chip.append(node('span',t?.icon||'▧','sp-chip-icon'),node('strong',child.title),node('small',child.description||`${t?.name||'空间'} · ${child.visibility==='private'?'私有':'公开'}`));list.append(chip);}stage.append(list);
+    for(const child of space.children){
+      const t=SPACE_TYPES[child.kind],chip=button('',()=>go(child.id),'sp-space-chip'),copy=node('span',undefined,'sp-chip-copy'),arrow=node('span','↗','sp-chip-arrow');
+      chip.title=child.title;arrow.setAttribute('aria-hidden','true');copy.append(node('strong',child.title),node('small',child.description||`${t?.name||'空间'} · ${child.visibility==='private'?'私有':'公开'}`));
+      chip.append(node('span',t?.icon||'▧','sp-chip-icon'),copy,arrow);list.append(chip);
+    }
+    if(!space.children.length)list.append(node('p',space.own?'这片星海还是空的。先放下一间书房、一张画布，或另一层宇宙。':'这里暂时没有公开的子空间。','sp-empty'));
+    info.append(list);stage.append(info);
   }
   function renderStudy(space){
     stage.className='sp-study';const main=node('main',undefined,'sp-library');
