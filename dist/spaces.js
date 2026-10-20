@@ -108,7 +108,12 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
       else if(space.kind==='writing')renderWriting(space);
       else if(space.kind==='drawing')await renderDrawing(space,generation);
       else if(space.kind==='html')renderHTML(space);
-      else if(space.kind==='book'){const f=frame();if(space.payload.html)f.srcdoc=space.payload.html;else f.src=`/api/files/${space.payload.fileId}`;stage.append(f);}
+      else if(space.kind==='book'){
+        if(space.payload.format==='pdf'){
+          const {mountPDF}=await import('./pdf-reader.js');if(generation!==epoch)return;
+          disposed=mountPDF(stage,{url:`/api/files/${space.payload.fileId}`,title:space.title});
+        }else{const f=frame();if(space.payload.html)f.srcdoc=space.payload.html;else f.src=`/api/files/${space.payload.fileId}`;stage.append(f);}
+      }
       else {const f=frame();f.srcdoc=legacyHtml({name:space.title,owner:'星屿用户',bio:''},space.payload);stage.append(f);}
     }catch(error){if(generation!==epoch)return;current=null;stage.replaceChildren();const box=node('div',undefined,'sp-loading');box.append(node('h2','暂时无法进入'),node('p',error.message),button('重试',route),button('返回星海',world),button('账号登录',()=>login()));stage.append(box);}
   }
@@ -135,8 +140,8 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     stage.className='sp-study';const main=node('main',undefined,'sp-library');
     const intro=node('div',undefined,'sp-library-heading');intro.append(node('div','THE QUIET LIBRARY','sp-eyebrow'),node('h1',space.title),node('p','把想法收在书里，把时间留给阅读。'));
     main.append(intro);const uploadState=node('p','','sp-upload-state');uploadState.setAttribute('aria-live','polite');
-    if(space.own){const tools=node('div',undefined,'sp-library-tools'),file=document.createElement('input');file.type='file';file.accept='.html,.htm,text/html';file.hidden=true;
-      const access=accessSelect();tools.append(button('↥ 上传 HTML 笔记',()=>file.click(),'sp-primary'),access,file);main.append(tools);
+    if(space.own){const tools=node('div',undefined,'sp-library-tools'),file=document.createElement('input');file.type='file';file.accept='.html,.htm,.pdf,text/html,application/pdf';file.hidden=true;
+      const access=accessSelect();tools.append(button('↥ 上传 HTML / PDF 笔记',()=>file.click(),'sp-primary'),access,file);main.append(tools);
       file.addEventListener('change',async()=>{if(!file.files[0]||busy)return;const selected=file.files[0];try{await upload(selected,space,access.value,uploadState);notify('笔记已放上书架。');await route();}catch(error){uploadState.textContent=error.message+' 重新选择同一文件可恢复上传。';}});
     }
     main.append(uploadState);const shelf=node('div',undefined,'sp-shelves');

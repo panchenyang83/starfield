@@ -4,11 +4,11 @@
 
 ## 安装
 
-上传 `starfield-universes.tar.gz` 到服务器 `/root/`，逐条执行：
+上传 `starfield-pdf-notes.tar.gz` 到服务器 `/root/`，逐条执行（先确认要发布的 PR 已合并）：
 
 ```bash
 mkdir -p /root/starfield-spaces
-tar -xzf /root/starfield-universes.tar.gz -C /root/starfield-spaces
+tar -xzf /root/starfield-pdf-notes.tar.gz -C /root/starfield-spaces
 sudo bash /root/starfield-spaces/deploy/install.sh
 ```
 
@@ -34,7 +34,9 @@ sudo bash /root/starfield-spaces/deploy/install.sh
 
 **星系空间**保留三维星空，也提供下方的文字入口。星系内部还可以创建这四类空间。系统每次加载当前层，不在一页里套出所有层；不设置固定层级上限。首版每层最多 500 个直接子空间，每账号最多 10000 个空间，受到实际资源和容量约束。
 
-**书房空间**初始为空书架。上传 `.html` / `.htm` 后，笔记成为一本书，点击进入整页阅读。打开书后的「空间设置」可以改书名和权限。书房底部「管理书目」可以删除书及其文件，删除不可撤销。
+**书房空间**初始为空书架。上传 `.html` / `.htm` / `.pdf` 后，笔记成为一本书，点击进入整页阅读。PDF 支持翻页、页码跳转、缩放、适合宽度和下载；加密文件会询问密码，密码不会保存或发给服务器。PDF.js 和中文字形资源随网站部署，无需把笔记提交给第三方预览服务。PDF 页面按页绘制，当前不提供文本搜索、批注编辑或可填写表单。损坏或不兼容的文件可下载到本地阅读。
+
+打开书后的「空间设置」可以改书名和权限。书房底部「管理书目」可以删除书及其文件，删除不可撤销。PDF 沿用 50 MiB 单文件和 500 MiB 账号容量、断点续传及上级私有保护；自定义 HTML 空间仍只接受 HTML。此版需要前端和后端一起升级，不能只复制网页。
 
 **文案空间**提供正文输入和实时排版预览。支持 `# 标题`、`## 二级标题`、`**加粗**`、`*斜体*` 和 `- 列表`，也可以用按钮插入格式。点击保存或 Ctrl/Cmd+S 保存到账号；支持导出 HTML。未保存时离开会提示。文案上限 256 KiB，更大的内容可作为 HTML 笔记上传。
 
