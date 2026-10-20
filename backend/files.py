@@ -22,6 +22,7 @@ class Files:
         self.reserve_free=reserve_free
         with store.connection() as db:
             db.executescript('''
+                CREATE TABLE IF NOT EXISTS file_gc (name TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS space_files (
                     id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id),
                     filename TEXT NOT NULL, size INTEGER NOT NULL, mime TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -31,11 +32,19 @@ class Files:
                     visibility TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL);
             ''')
 
+    def cleanup_deleted(self):
+        with self.store.connection(write=True) as db:
+            for row in db.execute('SELECT name FROM file_gc').fetchall():
+                try: (self.directory/row['name']).unlink(missing_ok=True)
+                except OSError: continue
+                db.execute('DELETE FROM file_gc WHERE name=?',(row['name'],))
+
     def disk(self,additional=0):
         if shutil.disk_usage(self.directory).free < self.reserve_free+additional:
             fail(507,'服务器剩余磁盘不足，请先清理文件或扩容。','disk_full')
 
     def start(self,owner,sid,data):
+        self.cleanup_deleted()
         name=data.get('filename')
         if not isinstance(name,str) or len(name)>200 or '/' in name or '\\' in name or any(ord(c)<32 for c in name):
             fail(400,'文件名无效。')

@@ -3,6 +3,7 @@ import re
 from urllib.parse import quote
 from .security import APIError, token_hash
 from .spaces import fail
+from .deletion import NodeDeletion
 
 SID=re.compile(r's-[a-f0-9]{32}\Z')
 FID=re.compile(r'f-[a-f0-9]{32}\Z')
@@ -26,6 +27,9 @@ def dispatch(handler,path):
             handler.respond(200,{'space':spaces.root(parts[3],uid)})
         elif len(parts)==3 and parts[1]=='spaces' and SID.fullmatch(parts[2]):
             handler.respond(200,{'space':spaces.get(parts[2],uid)})
+        elif len(parts)==4 and parts[1]=='spaces' and SID.fullmatch(parts[2]) and parts[3]=='delete-preview':
+            if uid is None: fail(401,'请先登录。','session')
+            handler.respond(200,NodeDeletion(files).preview(uid,parts[2]))
         elif len(parts)==3 and parts[1]=='uploads' and FID.fullmatch(parts[2]):
             if uid is None: fail(401,'请先登录。','session')
             handler.respond(200,{'upload':files.status(uid,parts[2])})
@@ -76,6 +80,6 @@ def dispatch(handler,path):
     elif len(parts)==3 and parts[1]=='uploads' and FID.fullmatch(parts[2]) and method=='DELETE':
         files.cancel(owner,parts[2]);handler.respond(200,{'ok':True})
     elif len(parts)==3 and parts[1]=='spaces' and SID.fullmatch(parts[2]) and method=='DELETE':
-        files.remove_book(owner,parts[2]);handler.respond(200,{'ok':True})
+        handler.respond(200,NodeDeletion(files).delete(owner,parts[2],data.get('deleteToken')))
     else: fail(404,'空间地址无效。','not_found')
     return True

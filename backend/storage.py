@@ -29,6 +29,8 @@ class Store:
                     user_id TEXT PRIMARY KEY REFERENCES users(id), node_id TEXT UNIQUE NOT NULL,
                     revision INTEGER NOT NULL, data TEXT NOT NULL, summary_data TEXT NOT NULL,
                     updated_at INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS deleted_nodes (
+                    user_id TEXT PRIMARY KEY REFERENCES users(id), revision INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS rate_limits (
                     bucket TEXT PRIMARY KEY, count INTEGER NOT NULL, reset_at INTEGER NOT NULL);
             """)
@@ -133,7 +135,8 @@ class Store:
             row = db.execute("SELECT revision FROM nodes WHERE user_id=?", (user["id"],)).fetchone()
             if (row and row["revision"] != revision) or (not row and revision is not None):
                 raise APIError(409, "conflict", "星系已在其他页面更新，请刷新后再修改。")
-            output = canonical_node(node, self.public_user(user), (row["revision"] if row else 0)+1)
+            deleted = db.execute('SELECT revision FROM deleted_nodes WHERE user_id=?',(user['id'],)).fetchone()
+            output = canonical_node(node, self.public_user(user), (row["revision"] if row else deleted['revision'] if deleted else 0)+1)
             db.execute("INSERT INTO nodes VALUES (?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET "
                        "revision=excluded.revision,data=excluded.data,summary_data=excluded.summary_data,updated_at=excluded.updated_at",
                        (user["id"], output["id"], output["revision"], json.dumps(output, ensure_ascii=False),

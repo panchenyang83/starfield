@@ -1,0 +1,31 @@
+import unittest
+import test_accounts
+
+
+class DeletionHTTPTests(unittest.TestCase):
+    def test_owner_csrf_preview_root_deletion_and_stale_recreate(self):
+        h=test_accounts.AccountHTTPTests();h.setUp()
+        try:
+            h.register();_,_,saved=h.save();old=saved['node']
+            _,_,result=h.request('GET','/api/spaces/root/'+old['id']);sid=result['space']['id']
+            path='/api/spaces/'+sid
+            self.assertEqual(h.request('GET',path+'/delete-preview',cookie=False)[0],401)
+            owner_cookie,owner_csrf=h.cookie,h.csrf
+            h.register('second_owner')
+            self.assertEqual(h.request('GET',path+'/delete-preview')[0],403)
+            self.assertEqual(h.request('DELETE',path,{'deleteToken':'0'*64})[0],403)
+            h.cookie,h.csrf=owner_cookie,owner_csrf
+            status,_,preview=h.request('GET',path+'/delete-preview');self.assertEqual(status,200)
+            self.assertEqual(h.request('DELETE',path,{'deleteToken':preview['token']},csrf=False)[0],403)
+            status,_,deleted=h.request('DELETE',path,{'deleteToken':preview['token']})
+            self.assertEqual(status,200,deleted);self.assertIsNone(deleted['node'])
+            self.assertEqual(h.request('GET','/api/nodes/'+old['id'])[0],404)
+            _,_,session=h.request('GET','/api/session');self.assertIsNotNone(session['user']);self.assertIsNone(session['node'])
+            self.assertEqual(h.save(old,old['revision'])[0],409)
+            status,_,new=h.save();self.assertEqual(status,200,new)
+            self.assertGreater(new['node']['revision'],old['revision'])
+            self.assertEqual(h.save(old,old['revision'])[0],409)
+            _,_,root=h.request('GET','/api/spaces/root/'+new['node']['id'])
+            self.assertNotEqual(root['space']['id'],sid)
+            self.assertEqual(h.request('DELETE',path,{'deleteToken':preview['token']})[0],404)
+        finally:h.tearDown()

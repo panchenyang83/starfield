@@ -1,6 +1,6 @@
 import {SPACE_TYPES,escapeText,documentHtml,spaceNodes} from './space-model.js';
 
-export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legacyHtml,login}){
+export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legacyHtml,login,onDeleted}){
   const stage=document.createElement('section');stage.id='spaceStage';stage.hidden=true;stage.setAttribute('aria-label','当前空间');document.body.append(stage);
   let current=null,epoch=0,dirty=false,busy=false,previousHash='',disposed=()=>{},sessionOwner=null;
   let initialHash=location.hash;
@@ -61,11 +61,47 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
   function modal(title){const d=document.createElement('dialog');d.className='sp-dialog';const h=node('header');h.append(node('h2',title),button('×',()=>d.close(),'sp-close'));d.append(h);document.body.append(d);d.addEventListener('close',()=>d.remove(),{once:true});d.showModal();return d;}
   function field(label,control){const e=node('label',undefined,'sp-field');e.append(node('span',label),control);return e;}
   function accessSelect(value='private'){const e=document.createElement('select');for(const [v,label]of[['private','仅自己可见'],['public','公开，任何访客可见']]){const o=node('option',label);o.value=v;e.append(o);}e.value=value;return e;}
+  async function deleteRoot(n){
+    if(!account.user||account.node?.id!==n.id)return;
+    const {space}=await api(`/spaces/root/${encodeURIComponent(n.id)}`);await deleteSpace(space);
+  }
+  async function deleteSpace(space){
+    if(!space.own||space.owner_id!==account.user?.id)return;
+    if(dirty||busy){notify('请先保存或导出当前内容，并等待上传完成。');return;}
+    const ownerEpoch=account.epoch,generation=epoch;
+    const preview=await api(`/spaces/${space.id}/delete-preview`);
+    if(account.epoch!==ownerEpoch||generation!==epoch)return;
+    const d=modal(preview.root?'删除整个星系':'删除节点'),form=node('form'),name=node('input'),error=node('p','','sp-error');
+    form.append(node('p',`将删除「${preview.title}」及其 ${preview.spaces-1} 个下级空间，包含 ${preview.files} 个文件（${(preview.bytes/1024/1024).toFixed(2)} MiB）和 ${preview.uploads} 个未完成上传。此操作不能撤销。`,'sp-hint'));
+    if(preview.root)form.append(node('p','主星会从大宇宙中移除。账号保留，之后可以重新创建星系。','sp-hint'));
+    name.autocomplete='off';name.required=true;name.placeholder=preview.title;name.setAttribute('aria-label','输入节点名称确认删除');
+    form.append(field('输入完整节点名称以确认',name),error);
+    const remove=node('button','确认删除','sp-button sp-danger');remove.type='submit';remove.disabled=true;form.append(remove);d.append(form);
+    name.addEventListener('input',()=>{remove.disabled=name.value!==preview.title;});
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();if(name.value!==preview.title||busy)return;
+      if(account.epoch!==ownerEpoch){d.close();notify('登录状态已改变，请重新操作。');return;}
+      busy=true;remove.disabled=true;name.disabled=true;const close=d.querySelector('.sp-close');close.disabled=true;
+      const preventClose=e=>e.preventDefault();d.addEventListener('cancel',preventClose);
+      try{
+        const result=await api(`/spaces/${space.id}`,{method:'DELETE',body:{deleteToken:preview.token},csrf:true});
+        busy=false;d.close();if(account.epoch!==ownerEpoch)return;
+        dirty=false;onDeleted?.(result);
+        if(result.root){world();await route();}
+        else if(current?.id===space.id){go(result.parentId);await route();}
+        else if(current)await route();
+        notify('节点及其下级内容已删除。');
+      }catch(err){error.textContent=err.message;name.disabled=err.status===409;remove.disabled=err.status===409;if(err.status===409)error.textContent+=' 请关闭窗口，重新打开删除范围。';}
+      finally{busy=false;close.disabled=false;d.removeEventListener('cancel',preventClose);}
+    });
+    name.focus();
+  }
   function settings(space){
     if(dirty){notify('请先保存或导出当前内容，再调整设置。');return;}
     const d=modal('空间设置'),form=node('form'),input=node('input'),access=accessSelect(space.visibility),error=node('p','','sp-error');input.value=space.title;input.maxLength=80;input.required=true;
     form.append(field('空间名称',input),field('访问权限',access),node('p','私有上级会保护下面的所有空间。公开前请确认内容适合展示。','sp-hint'),error);
     const save=node('button','保存设置','sp-primary');save.type='submit';form.append(save);d.append(form);
+    d.append(button(space.ancestors.length?'删除此节点及下级内容':'删除整个星系',()=>{d.close();return deleteSpace(space);},'sp-button sp-danger'));
     form.addEventListener('submit',async e=>{e.preventDefault();save.disabled=true;
       try{await api(`/spaces/${space.id}`,{method:'PUT',body:{title:input.value,visibility:access.value,revision:space.revision},csrf:true});d.close();await route();notify('空间设置已保存。');}
       catch(err){error.textContent=err.message;save.disabled=false;}});
@@ -156,7 +192,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     }
     main.append(shelf);
     if(space.own&&space.children.length){const manage=node('details',undefined,'sp-manage');manage.append(node('summary','管理书目'));
-      for(const book of space.children){const row=node('div');row.append(button(book.title,()=>go(book.id)),button('删除',async()=>{if(!confirm(`确定删除《${book.title}》及文件？此操作不能撤销。`))return;await api(`/spaces/${book.id}`,{method:'DELETE',body:{},csrf:true});await route();}));manage.append(row);}main.append(manage);}
+      for(const book of space.children){const row=node('div');row.append(button(book.title,()=>go(book.id)),button('删除',()=>deleteSpace({...book,own:true})));manage.append(row);}main.append(manage);}
     stage.append(main);
   }
   function renderHTML(space){
@@ -236,7 +272,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
   window.addEventListener('hashchange',route);
   window.addEventListener('beforeunload',e=>{if(dirty||busy){e.preventDefault();e.returnValue='';}});
   return {
-    openRoot,openLegacy,showCreate,go,
+    openRoot,openLegacy,showCreate,go,deleteRoot,
     get active(){return !stage.hidden;},
     get galaxy(){return current?.kind==='galaxy'&&!stage.hidden;},
     get current(){return current;},
