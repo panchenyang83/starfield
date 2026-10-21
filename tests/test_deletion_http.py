@@ -3,6 +3,22 @@ import test_accounts
 
 
 class DeletionHTTPTests(unittest.TestCase):
+    def test_last_legacy_leaf_can_be_deleted_then_main_node_edited(self):
+        h=test_accounts.AccountHTTPTests();h.setUp()
+        try:
+            h.register();_,_,saved=h.save()
+            _,_,root=h.request('GET','/api/spaces/root/'+saved['node']['id'])
+            leaf=root['space']['children'][0]['id'];path='/api/spaces/'+leaf
+            _,_,preview=h.request('GET',path+'/delete-preview')
+            status,_,result=h.request('DELETE',path,{'deleteToken':preview['token']})
+            self.assertEqual(status,200,result);node=result['node'];self.assertEqual(node['children'],[])
+            node['name']='删完子节点后改名'
+            status,_,saved=h.save(node,node['revision'])
+            self.assertEqual(status,200,saved);self.assertEqual(saved['node']['children'],[])
+            _,_,root=h.request('GET','/api/spaces/root/'+node['id'])
+            self.assertEqual(root['space']['children'],[])
+        finally:h.tearDown()
+
     def test_owner_csrf_preview_root_deletion_and_stale_recreate(self):
         h=test_accounts.AccountHTTPTests();h.setUp()
         try:

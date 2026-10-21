@@ -260,6 +260,8 @@ function openEditor(mode='create') {
   editorMode=mode; $('editorForm').reset(); $('formError').textContent='';
   template=mode==='edit'?(personal?.children[0]?.template||'journal'):'journal';
   importedHtml=mode==='edit'?(personal?.children[0]?.html||''):''; importedName=importedHtml?'已保存的 HTML 空间':'';
+  const emptyEdit=mode==='edit'&&!personal.children.length;
+  $('templateGrid').parentElement.hidden=emptyEdit;$('htmlFile').closest('.upload-area').hidden=emptyEdit;
   $('editorTitle').textContent=mode==='child'?'添加一颗子星':mode==='edit'?'整理你的星系':'点亮你的星系';
   $('editorIntro').textContent=mode==='child'?'添加一份笔记或作品。保存后，这处空间将向所有访客公开。':'给想法一个坐标。星系、子节点及 HTML 内容保存后均公开展示。';
   $('tagsField').hidden=mode==='child'; $('nodeTags').required=mode!=='child';
@@ -290,7 +292,7 @@ $('editorForm').addEventListener('submit',async e=>{
       candidate.children.push({id:`child-${Date.now()}`,title:name,description:bio,template,html:importedHtml});
     }else{
       candidate=createPersonalNode({name,tags:$('nodeTags').value,bio,template,html:importedHtml});
-      if(editorMode==='edit'&&personal){candidate.children=structuredClone(personal.children);candidate.children[0]={...candidate.children[0],template,html:importedHtml};}
+      if(editorMode==='edit'&&personal){candidate.children=structuredClone(personal.children);if(candidate.children.length)candidate.children[0]={...candidate.children[0],template,html:importedHtml};}
     }
     delete candidate.html;
     setEditorSaving(true);

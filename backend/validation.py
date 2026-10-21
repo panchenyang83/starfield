@@ -58,8 +58,8 @@ def validate_node(value):
         if tag not in clean_tags:
             clean_tags.append(tag)
     children = value.get("children")
-    if not isinstance(children, list) or not 1 <= len(children) <= 12:
-        invalid("每个星系需有 1–12 个子节点。")
+    if not isinstance(children, list) or len(children) > 12:
+        invalid("每个星系最多有 12 个旧版子节点。")
     cleaned, ids, total = [], set(), 0
     for child in children:
         if not isinstance(child, dict):
