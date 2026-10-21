@@ -82,7 +82,7 @@ function renderDetail() {
   const spaces=text('section','','spaces-section'), heading=text('div',example?'这片星系的入口':'星系里的空间','minor-heading'); heading.append(text('small',`${String(n.children.length).padStart(2,'0')} SPACES`)); spaces.append(heading);
   const enter=button('','visit-button enter-universe',()=>spacesUI.openRoot(n));enter.append(text('span','✧ 全局进入星系'),text('span','↗'));spaces.append(enter);
   if(example)spaces.append(text('p','可进入书房、手记、画稿与下一层星系。虚构示例，只读体验。','universe-entry-note'));
-  n.children.forEach(c=>{ const el=button('','space-item',()=>visitSpace(n,c)); el.append(text('span',({study:'▤',writing:'✎',drawing:'◈',galaxy:'✧'})[c.kind]||({math:'∑',gallery:'◇',music:'♪',journal:'✧'})[c.template]||'✧','space-symbol'),text('span',c.title),text('small','↗'));const row=text('div','','sp-space-row');row.append(el);if(own)row.append(button('删除','sp-space-delete sp-danger',()=>spacesUI.deleteChild(n,c).catch(error=>notify(error.message))));spaces.append(row); });
+  n.children.forEach(c=>{ const el=button('','space-item',()=>visitSpace(n,c)); el.append(text('span',({study:'▤',writing:'✎',drawing:'◈',galaxy:'✧'})[c.kind]||({math:'∑',gallery:'◇',music:'♪',journal:'✧'})[c.template]||'✧','space-symbol'),text('span',c.title),text('small','↗')); spaces.append(el); });
   box.append(spaces);
   if(own){const actions=text('div','','own-actions');actions.append(button('编辑星系','',()=>openEditor('edit')),button('＋ 添加子节点','',()=>openEditor('child')),button('删除星系','sp-danger',()=>spacesUI.deleteRoot(n).catch(error=>notify(error.message))));box.append(actions);}
   box.append(text('div','','detail-divider'));
