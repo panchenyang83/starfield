@@ -1,10 +1,11 @@
 import {SPACE_TYPES,escapeText,documentHtml,spaceNodes} from './space-model.js';
 
-export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legacyHtml,login,onDeleted}){
+export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legacyHtml,login,onDeleted,panels}){
   const stage=document.createElement('section');stage.id='spaceStage';stage.hidden=true;stage.setAttribute('aria-label','当前空间');document.body.append(stage);
   let current=null,epoch=0,dirty=false,busy=false,previousHash='',disposed=()=>{},sessionOwner=null;
   let initialHash=location.hash;
   const views=new Map();
+  let headerObserver=null;
   const node=(tag,content,cls)=>{const e=document.createElement(tag);if(content!==undefined)e.textContent=content;if(cls)e.className=cls;return e;};
   const button=(label,fn,cls='sp-button')=>{const e=node('button',label,cls);e.type='button';e.addEventListener('click',()=>Promise.resolve(fn()).catch(error=>notify(error.message)));return e;};
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -45,7 +46,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     const bar=node('header',undefined,'sp-top');bar.append(button('← 返回星图',()=>closeExample()),node('span',`${n.name} / ${c.title}`));stage.append(bar);
     const f=frame();f.srcdoc=legacyHtml(n,c);stage.append(f);
   }
-  function closeExample(){disposed();current=null;stage.hidden=true;document.body.classList.remove('in-space');leaveMap();}
+  function closeExample(){disposed();headerObserver?.disconnect();headerObserver=null;current=null;stage.hidden=true;document.body.classList.remove('in-space');leaveMap();}
   function header(space){
     const top=node('header',undefined,'sp-top');
     top.append(button('⌂ 星海',world));
@@ -57,6 +58,8 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     if(space.ancestors.some(a=>a.visibility==='private')&&space.visibility==='public')top.append(node('span','上级私有，仅自己可见','sp-access'));
     if(space.own)top.append(button('空间设置',()=>settings(space)));
     stage.append(top);
+    const measure=()=>stage.style.setProperty('--sp-top-height',`${top.getBoundingClientRect().height}px`);
+    measure();headerObserver=new ResizeObserver(measure);headerObserver.observe(top);
   }
   function modal(title){const d=document.createElement('dialog');d.className='sp-dialog';const h=node('header');h.append(node('h2',title),button('×',()=>d.close(),'sp-close'));d.append(h);document.body.append(d);d.addEventListener('close',()=>d.remove(),{once:true});d.showModal();return d;}
   function field(label,control){const e=node('label',undefined,'sp-field');e.append(node('span',label),control);return e;}
@@ -133,6 +136,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     const match=location.hash.match(/^#space\/(s-[a-f0-9]{32}|d-[a-z0-9-]+--[a-z0-9-]+)$/);
     if(location.hash!==previousHash&&!canLeave()){history.replaceState(null,'',previousHash||location.pathname+location.search);return;}
     previousHash=location.hash;dirty=false;
+    headerObserver?.disconnect();headerObserver=null;
     disposed();disposed=()=>{};const generation=++epoch;
     if(!match){const was=Boolean(current);current=null;stage.hidden=true;document.body.classList.remove('in-space');if(was)leaveMap();return;}
     document.body.classList.add('in-space');stage.hidden=false;stage.className='';stage.replaceChildren(node('div','正在进入空间…','sp-loading'));
@@ -171,6 +175,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     }
     if(!space.children.length)list.append(node('p',space.own?'这片星海还是空的。先放下一间书房、一张画布，或另一层宇宙。':'这里暂时没有公开的子空间。','sp-empty'));
     info.append(list);stage.append(info);
+    disposed=panels?.bindLeft(info,'当前星系')||(()=>{});
   }
   function renderStudy(space){
     stage.className='sp-study';const main=node('main',undefined,'sp-library');
