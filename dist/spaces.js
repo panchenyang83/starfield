@@ -1,10 +1,11 @@
 import {SPACE_TYPES,escapeText,documentHtml,spaceNodes} from './space-model.js';
 
-export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legacyHtml,login}){
+export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legacyHtml,login,onDeleted,panels}){
   const stage=document.createElement('section');stage.id='spaceStage';stage.hidden=true;stage.setAttribute('aria-label','当前空间');document.body.append(stage);
   let current=null,epoch=0,dirty=false,busy=false,previousHash='',disposed=()=>{},sessionOwner=null;
   let initialHash=location.hash;
   const views=new Map();
+  let headerObserver=null;
   const node=(tag,content,cls)=>{const e=document.createElement(tag);if(content!==undefined)e.textContent=content;if(cls)e.className=cls;return e;};
   const button=(label,fn,cls='sp-button')=>{const e=node('button',label,cls);e.type='button';e.addEventListener('click',()=>Promise.resolve(fn()).catch(error=>notify(error.message)));return e;};
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -45,7 +46,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     const bar=node('header',undefined,'sp-top');bar.append(button('← 返回星图',()=>closeExample()),node('span',`${n.name} / ${c.title}`));stage.append(bar);
     const f=frame();f.srcdoc=legacyHtml(n,c);stage.append(f);
   }
-  function closeExample(){disposed();current=null;stage.hidden=true;document.body.classList.remove('in-space');leaveMap();}
+  function closeExample(){disposed();headerObserver?.disconnect();headerObserver=null;current=null;stage.hidden=true;document.body.classList.remove('in-space');leaveMap();}
   function header(space){
     const top=node('header',undefined,'sp-top');
     top.append(button('⌂ 星海',world));
@@ -57,15 +58,53 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     if(space.ancestors.some(a=>a.visibility==='private')&&space.visibility==='public')top.append(node('span','上级私有，仅自己可见','sp-access'));
     if(space.own)top.append(button('空间设置',()=>settings(space)));
     stage.append(top);
+    const measure=()=>stage.style.setProperty('--sp-top-height',`${top.getBoundingClientRect().height}px`);
+    measure();headerObserver=new ResizeObserver(measure);headerObserver.observe(top);
   }
   function modal(title){const d=document.createElement('dialog');d.className='sp-dialog';const h=node('header');h.append(node('h2',title),button('×',()=>d.close(),'sp-close'));d.append(h);document.body.append(d);d.addEventListener('close',()=>d.remove(),{once:true});d.showModal();return d;}
   function field(label,control){const e=node('label',undefined,'sp-field');e.append(node('span',label),control);return e;}
   function accessSelect(value='private'){const e=document.createElement('select');for(const [v,label]of[['private','仅自己可见'],['public','公开，任何访客可见']]){const o=node('option',label);o.value=v;e.append(o);}e.value=value;return e;}
+  async function deleteRoot(n){
+    if(!account.user||account.node?.id!==n.id)return;
+    const {space}=await api(`/spaces/root/${encodeURIComponent(n.id)}`);await deleteSpace(space);
+  }
+  async function deleteSpace(space){
+    if(!space.own||space.owner_id!==account.user?.id)return;
+    if(dirty||busy){notify('请先保存或导出当前内容，并等待上传完成。');return;}
+    const ownerEpoch=account.epoch,generation=epoch;
+    const preview=await api(`/spaces/${space.id}/delete-preview`);
+    if(account.epoch!==ownerEpoch||generation!==epoch)return;
+    const d=modal(preview.root?'删除整个星系':'删除节点'),form=node('form'),name=node('input'),error=node('p','','sp-error');
+    form.append(node('p',`将删除「${preview.title}」及其 ${preview.spaces-1} 个下级空间，包含 ${preview.files} 个文件（${(preview.bytes/1024/1024).toFixed(2)} MiB）和 ${preview.uploads} 个未完成上传。此操作不能撤销。`,'sp-hint'));
+    if(preview.root)form.append(node('p','主星会从大宇宙中移除。账号保留，之后可以重新创建星系。','sp-hint'));
+    name.autocomplete='off';name.required=true;name.placeholder=preview.title;name.setAttribute('aria-label','输入节点名称确认删除');
+    form.append(field('输入完整节点名称以确认',name),error);
+    const remove=node('button','确认删除','sp-button sp-danger');remove.type='submit';remove.disabled=true;form.append(remove);d.append(form);
+    name.addEventListener('input',()=>{remove.disabled=name.value!==preview.title;});
+    form.addEventListener('submit',async event=>{
+      event.preventDefault();if(name.value!==preview.title||busy)return;
+      if(account.epoch!==ownerEpoch){d.close();notify('登录状态已改变，请重新操作。');return;}
+      busy=true;remove.disabled=true;name.disabled=true;const close=d.querySelector('.sp-close');close.disabled=true;
+      const preventClose=e=>e.preventDefault();d.addEventListener('cancel',preventClose);
+      try{
+        const result=await api(`/spaces/${space.id}`,{method:'DELETE',body:{deleteToken:preview.token},csrf:true});
+        busy=false;d.close();if(account.epoch!==ownerEpoch)return;
+        dirty=false;onDeleted?.(result);
+        if(result.root){world();await route();}
+        else if(current?.id===space.id){go(result.parentId);await route();}
+        else if(current)await route();
+        notify('节点及其下级内容已删除。');
+      }catch(err){error.textContent=err.message;name.disabled=err.status===409;remove.disabled=err.status===409;if(err.status===409)error.textContent+=' 请关闭窗口，重新打开删除范围。';}
+      finally{busy=false;close.disabled=false;d.removeEventListener('cancel',preventClose);}
+    });
+    name.focus();
+  }
   function settings(space){
     if(dirty){notify('请先保存或导出当前内容，再调整设置。');return;}
     const d=modal('空间设置'),form=node('form'),input=node('input'),access=accessSelect(space.visibility),error=node('p','','sp-error');input.value=space.title;input.maxLength=80;input.required=true;
     form.append(field('空间名称',input),field('访问权限',access),node('p','私有上级会保护下面的所有空间。公开前请确认内容适合展示。','sp-hint'),error);
     const save=node('button','保存设置','sp-primary');save.type='submit';form.append(save);d.append(form);
+    d.append(button(space.ancestors.length?'删除此节点及下级内容':'删除整个星系',()=>{d.close();return deleteSpace(space);},'sp-button sp-danger'));
     form.addEventListener('submit',async e=>{e.preventDefault();save.disabled=true;
       try{await api(`/spaces/${space.id}`,{method:'PUT',body:{title:input.value,visibility:access.value,revision:space.revision},csrf:true});d.close();await route();notify('空间设置已保存。');}
       catch(err){error.textContent=err.message;save.disabled=false;}});
@@ -97,6 +136,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     const match=location.hash.match(/^#space\/(s-[a-f0-9]{32}|d-[a-z0-9-]+--[a-z0-9-]+)$/);
     if(location.hash!==previousHash&&!canLeave()){history.replaceState(null,'',previousHash||location.pathname+location.search);return;}
     previousHash=location.hash;dirty=false;
+    headerObserver?.disconnect();headerObserver=null;
     disposed();disposed=()=>{};const generation=++epoch;
     if(!match){const was=Boolean(current);current=null;stage.hidden=true;document.body.classList.remove('in-space');if(was)leaveMap();return;}
     document.body.classList.add('in-space');stage.hidden=false;stage.className='';stage.replaceChildren(node('div','正在进入空间…','sp-loading'));
@@ -108,7 +148,12 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
       else if(space.kind==='writing')renderWriting(space);
       else if(space.kind==='drawing')await renderDrawing(space,generation);
       else if(space.kind==='html')renderHTML(space);
-      else if(space.kind==='book'){const f=frame();if(space.payload.html)f.srcdoc=space.payload.html;else f.src=`/api/files/${space.payload.fileId}`;stage.append(f);}
+      else if(space.kind==='book'){
+        if(space.payload.format==='pdf'){
+          const {mountPDF}=await import('./pdf-reader.js');if(generation!==epoch)return;
+          disposed=mountPDF(stage,{url:`/api/files/${space.payload.fileId}`,title:space.title});
+        }else{const f=frame();if(space.payload.html)f.srcdoc=space.payload.html;else f.src=`/api/files/${space.payload.fileId}`;stage.append(f);}
+      }
       else {const f=frame();f.srcdoc=legacyHtml({name:space.title,owner:'星屿用户',bio:''},space.payload);stage.append(f);}
     }catch(error){if(generation!==epoch)return;current=null;stage.replaceChildren();const box=node('div',undefined,'sp-loading');box.append(node('h2','暂时无法进入'),node('p',error.message),button('重试',route),button('返回星海',world),button('账号登录',()=>login()));stage.append(box);}
   }
@@ -130,13 +175,14 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     }
     if(!space.children.length)list.append(node('p',space.own?'这片星海还是空的。先放下一间书房、一张画布，或另一层宇宙。':'这里暂时没有公开的子空间。','sp-empty'));
     info.append(list);stage.append(info);
+    disposed=panels?.bindLeft(info,'当前星系')||(()=>{});
   }
   function renderStudy(space){
     stage.className='sp-study';const main=node('main',undefined,'sp-library');
     const intro=node('div',undefined,'sp-library-heading');intro.append(node('div','THE QUIET LIBRARY','sp-eyebrow'),node('h1',space.title),node('p','把想法收在书里，把时间留给阅读。'));
     main.append(intro);const uploadState=node('p','','sp-upload-state');uploadState.setAttribute('aria-live','polite');
-    if(space.own){const tools=node('div',undefined,'sp-library-tools'),file=document.createElement('input');file.type='file';file.accept='.html,.htm,text/html';file.hidden=true;
-      const access=accessSelect();tools.append(button('↥ 上传 HTML 笔记',()=>file.click(),'sp-primary'),access,file);main.append(tools);
+    if(space.own){const tools=node('div',undefined,'sp-library-tools'),file=document.createElement('input');file.type='file';file.accept='.html,.htm,.pdf,text/html,application/pdf';file.hidden=true;
+      const access=accessSelect();tools.append(button('↥ 上传 HTML / PDF 笔记',()=>file.click(),'sp-primary'),access,file);main.append(tools);
       file.addEventListener('change',async()=>{if(!file.files[0]||busy)return;const selected=file.files[0];try{await upload(selected,space,access.value,uploadState);notify('笔记已放上书架。');await route();}catch(error){uploadState.textContent=error.message+' 重新选择同一文件可恢复上传。';}});
     }
     main.append(uploadState);const shelf=node('div',undefined,'sp-shelves');
@@ -151,7 +197,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     }
     main.append(shelf);
     if(space.own&&space.children.length){const manage=node('details',undefined,'sp-manage');manage.append(node('summary','管理书目'));
-      for(const book of space.children){const row=node('div');row.append(button(book.title,()=>go(book.id)),button('删除',async()=>{if(!confirm(`确定删除《${book.title}》及文件？此操作不能撤销。`))return;await api(`/spaces/${book.id}`,{method:'DELETE',body:{},csrf:true});await route();}));manage.append(row);}main.append(manage);}
+      for(const book of space.children){const row=node('div');row.append(button(book.title,()=>go(book.id)),button('删除',()=>deleteSpace({...book,own:true})));manage.append(row);}main.append(manage);}
     stage.append(main);
   }
   function renderHTML(space){
@@ -231,7 +277,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
   window.addEventListener('hashchange',route);
   window.addEventListener('beforeunload',e=>{if(dirty||busy){e.preventDefault();e.returnValue='';}});
   return {
-    openRoot,openLegacy,showCreate,go,
+    openRoot,openLegacy,showCreate,go,deleteRoot,
     get active(){return !stage.hidden;},
     get galaxy(){return current?.kind==='galaxy'&&!stage.hidden;},
     get current(){return current;},

@@ -3,6 +3,7 @@ import { createUniverse } from './scene.js';
 import { AccountClient, mergeNodes, legacyImportCandidate, validateCredentials } from './account.js';
 import { createSpaceUI } from './spaces.js';
 import { createDemoSpaces } from './demo-spaces.js';
+import { createPanelControls } from './panels.js';
 
 const $ = id => document.getElementById(id);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -10,6 +11,8 @@ const STORE = 'xingyu.personal.v1';
 let personal = null, legacyPersonal = null, publicNodes = [], universe = null, selected = null, cluster = 'all', autoRotate = !reduced;
 let editorMode = 'create', template = 'journal', importedHtml = '', importedName = '', toastTimer, fileGeneration = 0;
 const account = new AccountClient();
+const panels=createPanelControls({detail:$('detailPanel')});
+panels.bindLeft(document.querySelector('.left-rail'),'星海导航');
 const demoSpaces=createDemoSpaces(demoNodes);
 let spacesUI=null,worldView=null;
 const mapViews=new Map();
@@ -67,6 +70,7 @@ function selectNode(node, fly = true) {
     $('search').value=''; if(cluster!=='all'&&cluster!==node.cluster) cluster='all'; applyFilters();
   }
   selected = node;
+  panels.openDetail();
   if (fly) universe?.focusNode(node.id);
   renderDetail();
   $('myNav').classList.toggle('active', isOwn(node));
@@ -75,6 +79,7 @@ function selectNode(node, fly = true) {
 function renderDetail() {
   if (!selected) return;
   const n = selected, own = isOwn(n), example=demoNodes.some(node=>node.id===n.id), box = $('detailPanel'); box.replaceChildren();
+  panels.addDetailClose();
   const eye = text('div','', 'panel-eyebrow'); eye.append(text('span',own ? 'YOUR CONSTELLATION' : 'A NEARBY SOUL'),text('span',own?'我的星系':example?'示例节点':'用户星系','sample-label')); box.append(eye);
   const head = text('div','','person-head'), title = text('div','','person-title'); title.append(text('h2',n.name),text('small',`@ ${n.owner}`)); head.append(text('div',n.owner.slice(0,1),'person-avatar'),title); box.append(head,text('p',n.bio,'node-bio'));
   const tags = text('div','','tags'); n.tags.forEach(t=>tags.append(button(`# ${t}`,'tag',()=>{$('search').value=t;cluster='all';applyFilters();$('search').focus();}))); box.append(tags);
@@ -84,7 +89,7 @@ function renderDetail() {
   if(example)spaces.append(text('p','可进入书房、手记、画稿与下一层星系。虚构示例，只读体验。','universe-entry-note'));
   n.children.forEach(c=>{ const el=button('','space-item',()=>visitSpace(n,c)); el.append(text('span',({study:'▤',writing:'✎',drawing:'◈',galaxy:'✧'})[c.kind]||({math:'∑',gallery:'◇',music:'♪',journal:'✧'})[c.template]||'✧','space-symbol'),text('span',c.title),text('small','↗')); spaces.append(el); });
   box.append(spaces);
-  if(own){const actions=text('div','','own-actions');actions.append(button('编辑星系','',()=>openEditor('edit')),button('＋ 添加子节点','',()=>openEditor('child')));box.append(actions);}
+  if(own){const actions=text('div','','own-actions');actions.append(button('编辑星系','',()=>openEditor('edit')),button('＋ 添加子节点','',()=>openEditor('child')),button('删除星系','sp-danger',()=>spacesUI.deleteRoot(n).catch(error=>notify(error.message))));box.append(actions);}
   box.append(text('div','','detail-divider'));
   const relatedSection=text('section','','related-section'), rh=text('div','顺着引力，遇见','minor-heading');rh.append(text('small','RESONANCE'));relatedSection.append(rh);
   relatedNodes(n,nodes,3).forEach(({node,reason})=>{const el=button('','related-item',()=>{if(cluster!=='all'&&node.cluster!==cluster){cluster='all';applyFilters();}selectNode(node);});const dot=text('span','','related-dot');dot.style.setProperty('--dot-color',node.color);const content=text('span','');content.append(text('strong',node.name),text('small',reason));el.append(dot,content,text('span','↗','related-arrow'));relatedSection.append(el);});box.append(relatedSection);
@@ -260,6 +265,8 @@ function openEditor(mode='create') {
   editorMode=mode; $('editorForm').reset(); $('formError').textContent='';
   template=mode==='edit'?(personal?.children[0]?.template||'journal'):'journal';
   importedHtml=mode==='edit'?(personal?.children[0]?.html||''):''; importedName=importedHtml?'已保存的 HTML 空间':'';
+  const emptyEdit=mode==='edit'&&!personal.children.length;
+  $('templateGrid').parentElement.hidden=emptyEdit;$('htmlFile').closest('.upload-area').hidden=emptyEdit;
   $('editorTitle').textContent=mode==='child'?'添加一颗子星':mode==='edit'?'整理你的星系':'点亮你的星系';
   $('editorIntro').textContent=mode==='child'?'添加一份笔记或作品。保存后，这处空间将向所有访客公开。':'给想法一个坐标。星系、子节点及 HTML 内容保存后均公开展示。';
   $('tagsField').hidden=mode==='child'; $('nodeTags').required=mode!=='child';
@@ -290,7 +297,7 @@ $('editorForm').addEventListener('submit',async e=>{
       candidate.children.push({id:`child-${Date.now()}`,title:name,description:bio,template,html:importedHtml});
     }else{
       candidate=createPersonalNode({name,tags:$('nodeTags').value,bio,template,html:importedHtml});
-      if(editorMode==='edit'&&personal){candidate.children=structuredClone(personal.children);candidate.children[0]={...candidate.children[0],template,html:importedHtml};}
+      if(editorMode==='edit'&&personal){candidate.children=structuredClone(personal.children);if(candidate.children.length)candidate.children[0]={...candidate.children[0],template,html:importedHtml};}
     }
     delete candidate.html;
     setEditorSaving(true);
@@ -345,8 +352,8 @@ for(const dialog of [$('editorDialog'),$('spaceDialog'),$('accountDialog')])dial
 function renderFallback(list){const box=$('fallbackNodes');box.replaceChildren();list.forEach(n=>box.append(button(n.name,'',()=>selectNode(n,false))));}
 try{universe=createUniverse($('universe'),{nodes,clusters,onSelect:n=>spacesUI?.galaxy?spacesUI.go(n.id):selectNode(n),onHover:(n,p)=>{const box=$('hoverCard');box.hidden=!n||Boolean(spacesUI?.active);if(n){box.replaceChildren(text('span',n.name),text('small',`${n.owner} · 点击进入星系`));box.style.left=`${Math.min(p.x+18,innerWidth-210)}px`;box.style.top=`${Math.min(p.y+18,innerHeight-100)}px`;}}});updateRotation();}
 catch(err){console.error('Starfield scene unavailable',err);$('fallback').hidden=false;renderFallback(nodes);}
-renderClusters();selectNode(demoNodes.find(n=>n.featured)||demoNodes[0],false);applyFilters();
-spacesUI=createSpaceUI({account,notify,demoSpaces,legacyHtml:templateHtml,login:()=>openAccount(),enterMap:(list,id)=>{if(!worldView)worldView=universe?.getView();if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=id;universe?.setNodes(list);universe?.setFilter(null);if(mapViews.has(id))universe?.setView(mapViews.get(id));else universe?.reset();},leaveMap:()=>{if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=null;universe?.setNodes(nodes);applyFilters();if(worldView){universe?.setView(worldView);worldView=null;}}});
+renderClusters();selected=demoNodes.find(n=>n.featured)||demoNodes[0];renderDetail();applyFilters();
+spacesUI=createSpaceUI({account,notify,demoSpaces,panels,onDeleted:result=>{publicGeneration++;spaceGeneration++;const previous=personal?.id;account.node=result.node;personal=result.node;publicNodes=publicNodes.filter(n=>n.id!==previous);if(personal)publicNodes.push(asSummary(personal));rebuildNodes();renderAccount();},legacyHtml:templateHtml,login:()=>openAccount(),enterMap:(list,id)=>{if(!worldView)worldView=universe?.getView();if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=id;universe?.setNodes(list);universe?.setFilter(null);if(mapViews.has(id))universe?.setView(mapViews.get(id));else universe?.reset();},leaveMap:()=>{if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=null;universe?.setNodes(nodes);applyFilters();if(worldView){universe?.setView(worldView);worldView=null;}}});
 if(location.hash.startsWith('#space/d-'))spacesUI.ready();
 renderAccount();connectAccounts();loadPublicNodes();
 window.addEventListener('pagehide',e=>{if(!e.persisted)universe?.dispose();});

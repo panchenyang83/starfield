@@ -22,6 +22,7 @@ class Files:
         self.reserve_free=reserve_free
         with store.connection() as db:
             db.executescript('''
+                CREATE TABLE IF NOT EXISTS file_gc (name TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS space_files (
                     id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id),
                     filename TEXT NOT NULL, size INTEGER NOT NULL, mime TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -31,11 +32,19 @@ class Files:
                     visibility TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL);
             ''')
 
+    def cleanup_deleted(self):
+        with self.store.connection(write=True) as db:
+            for row in db.execute('SELECT name FROM file_gc').fetchall():
+                try: (self.directory/row['name']).unlink(missing_ok=True)
+                except OSError: continue
+                db.execute('DELETE FROM file_gc WHERE name=?',(row['name'],))
+
     def disk(self,additional=0):
         if shutil.disk_usage(self.directory).free < self.reserve_free+additional:
             fail(507,'服务器剩余磁盘不足，请先清理文件或扩容。','disk_full')
 
     def start(self,owner,sid,data):
+        self.cleanup_deleted()
         name=data.get('filename')
         if not isinstance(name,str) or len(name)>200 or '/' in name or '\\' in name or any(ord(c)<32 for c in name):
             fail(400,'文件名无效。')
@@ -59,11 +68,15 @@ class Files:
                     fail(409,'HTML 空间已在其他页面更新，请重新进入后再上传。','conflict')
                 if space['kind']=='study' and db.execute('SELECT count(*) FROM spaces WHERE parent_id=?',(sid,)).fetchone()[0]>=500:
                     fail(400,'当前书房最多 500 本书，请新建书房。')
+            elif space['kind']=='study' and name.lower().endswith('.pdf'):
+                mime='application/pdf'
+                if db.execute('SELECT count(*) FROM spaces WHERE parent_id=?',(sid,)).fetchone()[0]>=500:
+                    fail(400,'当前书房最多 500 本书，请新建书房。')
             elif space['kind']=='drawing' and name.lower().endswith('.png'):
                 mime='image/png'
                 if type(data.get('revision')) is not int or data['revision']!=space['revision']:
                     fail(409,'画稿已在其他页面更新，请先导出再重新打开。','conflict')
-            else: fail(400,'书房和自定义空间支持 HTML 文件；画稿支持 PNG。')
+            else: fail(400,'书房支持 HTML 或 PDF；自定义空间支持 HTML；画稿支持 PNG。')
             used=db.execute('SELECT coalesce(sum(size),0) FROM space_files WHERE owner_id=?',(owner,)).fetchone()[0]
             reserved=db.execute('SELECT coalesce(sum(size),0) FROM space_uploads WHERE owner_id=?',(owner,)).fetchone()[0]
             if used+reserved+size>self.account_limit:
@@ -127,6 +140,10 @@ class Files:
             if row['mime']=='image/png':
                 with path.open('rb') as source:
                     if source.read(8)!=b'\x89PNG\r\n\x1a\n': fail(400,'画稿不是有效的 PNG 文件。')
+            if row['mime']=='application/pdf':
+                with path.open('rb') as source:
+                    if not source.read(8).startswith(b'%PDF-'):
+                        fail(400,'文件不是有效的 PDF，请选择原始 PDF 文件。')
             final=self.directory/uid
             # Preserve the resumable source until the database transaction commits.
             self.disk(row['size'])
@@ -140,7 +157,7 @@ class Files:
                 sid='s-'+uuid.uuid4().hex
                 db.execute('INSERT INTO spaces VALUES (?,?,?,?,?,?,?,?,?,?)',
                            (sid,owner,space['id'],'book',title(Path(row['filename']).stem[:80] or '笔记'),row['visibility'],1,
-                            json.dumps({'fileId':uid}),None,int(time.time())))
+                            json.dumps({'fileId':uid,**({'format':'pdf'} if row['mime']=='application/pdf' else {})}),None,int(time.time())))
             else:
                 sid=space['id'];old_file=json.loads(space['payload']).get('fileId')
                 db.execute('UPDATE spaces SET payload=?,revision=revision+1 WHERE id=?',(json.dumps({'fileId':uid}),sid))

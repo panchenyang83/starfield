@@ -4,6 +4,31 @@ from test_accounts import AccountHTTPTests
 
 
 class SpaceHTTPTests(unittest.TestCase):
+    def test_pdf_upload_and_authorized_binary_response(self):
+        h=AccountHTTPTests();h.setUp()
+        try:
+            h.register();_,_,saved=h.save()
+            _,_,result=h.request('GET','/api/spaces/root/'+saved['node']['id'])
+            _,_,result=h.request('POST','/api/spaces/'+result['space']['id']+'/children',{'kind':'study','title':'PDF 书房'})
+            study=result['space'];content=b'%PDF-1.7\nexample\n%%EOF'
+            status,_,result=h.request('POST','/api/spaces/'+study['id']+'/uploads',{'filename':'note.pdf','size':len(content),'visibility':'public'})
+            self.assertEqual(status,201,result);task=result['upload']
+            status,_,result=h.request('PUT','/api/uploads/'+task['id'],raw=content,headers={'Content-Type':'application/octet-stream','X-Upload-Offset':'0'})
+            self.assertEqual(status,200,result)
+            status,_,result=h.request('POST','/api/uploads/'+task['id']+'/complete',{})
+            self.assertEqual(status,200,result);fid=result['fileId']
+            self.assertEqual(result['space']['payload']['format'],'pdf')
+            self.assertEqual(h.request('GET','/api/files/'+fid,cookie=False)[0],404)
+            conn=http.client.HTTPConnection('127.0.0.1',h.server.server_port,timeout=10)
+            conn.request('GET','/api/files/'+fid,headers={'Cookie':h.cookie})
+            response=conn.getresponse()
+            self.assertEqual(response.status,200)
+            self.assertEqual(response.getheader('Content-Type'),'application/pdf')
+            self.assertEqual(response.getheader('Cache-Control'),'no-store')
+            self.assertEqual(response.getheader('X-Content-Type-Options'),'nosniff')
+            self.assertEqual(response.read(),content);conn.close()
+        finally:h.tearDown()
+
     def test_nested_permissions_and_streamed_note_upload(self):
         h=AccountHTTPTests()
         h.setUp()

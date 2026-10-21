@@ -91,14 +91,16 @@ class Spaces:
                 fail(404, '请先创建主星系。', 'not_found')
             owner = entry['user_id']
             node = json.loads(entry['data'])
-            sid = 's-' + uuid.uuid5(uuid.NAMESPACE_URL, 'starfield-root:'+owner).hex
+            deleted=db.execute('SELECT revision FROM deleted_nodes WHERE user_id=?',(owner,)).fetchone()
+            generation=':'+str(deleted['revision']) if deleted else ''
+            sid = 's-' + uuid.uuid5(uuid.NAMESPACE_URL, 'starfield-root:'+owner+generation).hex
             now = int(time.time())
             previous=db.execute('SELECT payload FROM spaces WHERE id=?',(sid,)).fetchone()
             migrate=not previous or json.loads(previous['payload']).get('nodeRevision')!=entry['revision']
             db.execute('INSERT OR IGNORE INTO spaces VALUES (?,?,?,?,?,?,?,?,?,?)',
                        (sid,owner,None,'galaxy',node['name'],'public',1,'{}','__root__',now))
             for child in (node.get('children',[]) if migrate else []):
-                cid = 's-' + uuid.uuid5(uuid.NAMESPACE_URL, owner+':'+child['id']).hex
+                cid = 's-' + uuid.uuid5(uuid.NAMESPACE_URL, owner+':'+child['id']+generation).hex
                 db.execute('INSERT INTO spaces VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_id,legacy_key) DO UPDATE SET payload=excluded.payload',
                            (cid,owner,sid,'legacy',child['title'],'public',1,
                             json.dumps(child,ensure_ascii=False),child['id'],now))
