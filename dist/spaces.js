@@ -55,7 +55,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     crumb.append(node('strong',space.title));top.append(crumb);
     top.append(node('span',space.demo?'示例星系 · 只读':space.visibility==='private'?'◌ 私有':'◉ 公开','sp-access'));
     if(space.ancestors.some(a=>a.visibility==='private')&&space.visibility==='public')top.append(node('span','上级私有，仅自己可见','sp-access'));
-    if(space.own)top.append(button('空间设置',()=>settings(space)));
+    if(space.own)top.append(button('空间设置',()=>settings(space)),button(space.ancestors.length?'删除节点':'删除星系',()=>deleteSpace(space),'sp-button sp-danger'));
     stage.append(top);
   }
   function modal(title){const d=document.createElement('dialog');d.className='sp-dialog';const h=node('header');h.append(node('h2',title),button('×',()=>d.close(),'sp-close'));d.append(h);document.body.append(d);d.addEventListener('close',()=>d.remove(),{once:true});d.showModal();return d;}
@@ -64,6 +64,13 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
   async function deleteRoot(n){
     if(!account.user||account.node?.id!==n.id)return;
     const {space}=await api(`/spaces/root/${encodeURIComponent(n.id)}`);await deleteSpace(space);
+  }
+  async function deleteChild(n,child){
+    if(!account.user||account.node?.id!==n.id)return;
+    const {space}=await api(`/spaces/root/${encodeURIComponent(n.id)}`);
+    const target=space.children.find(item=>item.id===child.spaceId||item.legacyId===child.id);
+    if(!target){notify('节点已变化，请刷新后重试。');return;}
+    await deleteSpace({...target,own:space.own});
   }
   async function deleteSpace(space){
     if(!space.own||space.owner_id!==account.user?.id)return;
@@ -160,14 +167,17 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     const heading=node('div',undefined,'sp-galaxy-heading'),orb=node('span','✧','person-avatar'),title=node('h1',space.title);orb.setAttribute('aria-hidden','true');title.id='spGalaxyTitle';heading.append(orb,title);info.append(heading);
     if(space.description)info.append(node('p',space.description,'sp-world-description'));
     info.append(node('p','拖动旋转 · 滚轮缩放 · 点击星星进入','sp-galaxy-guide'));
-    if(space.own)info.append(button('＋ 创建子空间',showCreate,'sp-primary'));
+    if(space.own){const actions=node('div',undefined,'sp-galaxy-actions');actions.append(button('＋ 创建子空间',showCreate,'sp-primary'),button(space.ancestors.length?'删除此星系':'删除整个星系',()=>deleteSpace(space),'sp-button sp-danger'));info.append(actions);}
     info.append(node('div',undefined,'detail-divider'));
     const section=node('div','当前层空间','minor-heading');section.append(node('small',`${space.children.length} 处`));info.append(section);
     const list=node('nav',undefined,'sp-space-list');list.setAttribute('aria-label','当前层子空间');
     for(const child of space.children){
       const t=SPACE_TYPES[child.kind],chip=button('',()=>go(child.id),'sp-space-chip'),copy=node('span',undefined,'sp-chip-copy'),arrow=node('span','↗','sp-chip-arrow');
       chip.title=child.title;arrow.setAttribute('aria-hidden','true');copy.append(node('strong',child.title),node('small',child.description||`${t?.name||'空间'} · ${child.visibility==='private'?'私有':'公开'}`));
-      chip.append(node('span',t?.icon||'▧','sp-chip-icon'),copy,arrow);list.append(chip);
+      chip.append(node('span',t?.icon||'▧','sp-chip-icon'),copy,arrow);
+      const row=node('div',undefined,'sp-space-row');row.append(chip);
+      if(space.own)row.append(button('删除',()=>deleteSpace({...child,own:true}),'sp-space-delete sp-danger'));
+      list.append(row);
     }
     if(!space.children.length)list.append(node('p',space.own?'这片星海还是空的。先放下一间书房、一张画布，或另一层宇宙。':'这里暂时没有公开的子空间。','sp-empty'));
     info.append(list);stage.append(info);
@@ -272,7 +282,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
   window.addEventListener('hashchange',route);
   window.addEventListener('beforeunload',e=>{if(dirty||busy){e.preventDefault();e.returnValue='';}});
   return {
-    openRoot,openLegacy,showCreate,go,deleteRoot,
+    openRoot,openLegacy,showCreate,go,deleteRoot,deleteChild,
     get active(){return !stage.hidden;},
     get galaxy(){return current?.kind==='galaxy'&&!stage.hidden;},
     get current(){return current;},
