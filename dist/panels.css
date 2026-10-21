@@ -1,7 +1,7 @@
 /* Keep the star map usable while either navigation panel is tucked away. */
 .panel-toggle{display:flex;align-items:center;justify-content:flex-end;width:100%;min-height:36px;padding:2px 0 10px;color:#91a8c8;font-size:11px;letter-spacing:1px}
 .panel-toggle:hover{color:#eff3ff}
-.left-rail{max-height:calc(100dvh - 235px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#4b628555 transparent}
+.left-rail{top:102px;max-height:calc(100dvh - 235px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#4b628555 transparent}
 .panel-content{min-width:0}
 .left-rail.is-collapsed,.sp-galaxy-info.is-collapsed{width:auto;max-width:calc(100vw - 36px);max-height:none;overflow:visible;padding:0;border:0;background:none;box-shadow:none;backdrop-filter:none}
 .is-collapsed>.panel-toggle{justify-content:center;min-height:44px;padding:0 15px;border:1px solid var(--border);border-radius:8px;background:#0c1423e6;backdrop-filter:blur(18px);box-shadow:0 8px 28px #0002}
@@ -14,13 +14,14 @@
 .sp-html-reader{height:calc(100dvh - var(--sp-top-height,68px) - 72px)}
 .sp-drawing-wrap .sp-tools{top:var(--sp-top-height,66px)}
 
+@media(min-width:701px) and (max-width:900px){.left-rail{top:84px}}
 @media(max-width:700px){
   .topbar{left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));top:env(safe-area-inset-top);height:68px;gap:6px}
   .topbar .brand{min-width:82px;font-size:17px;gap:5px;letter-spacing:2px}.topbar .brand-star{font-size:29px}.brand-en{font-size:5px;letter-spacing:2px}
   .topbar .main-nav{display:flex;order:3;width:36px;flex-shrink:0;height:44px}.main-nav #exploreNav{display:none}.main-nav #myNav{font-size:0;width:36px;height:44px;border:1px solid var(--border);border-radius:5px;padding:0}.main-nav #myNav:before{content:'⌂';font-size:20px}.main-nav .nav-dot,.main-nav .nav-item:after{display:none}
   .topbar .header-actions{gap:5px;width:auto;flex:1;min-width:0}.topbar .search-wrap{width:auto;min-width:25px;flex:1;height:44px;padding:0 9px}.search-wrap input{font-size:16px}.search-wrap kbd{display:none}
   .topbar .create-button{font-size:0;width:34px;height:44px;padding:0;flex-shrink:0}.create-button span{font-size:22px;margin:0}.topbar .account-button{width:34px;height:44px;min-height:44px;padding:0;flex-shrink:0}.account-button #accountLabel{display:none}
-  .left-rail{left:max(12px,env(safe-area-inset-left));top:calc(82px + env(safe-area-inset-top));width:min(300px,calc(100vw - 24px));max-height:calc(100dvh - 170px - env(safe-area-inset-top) - env(safe-area-inset-bottom));padding:14px 16px;border:1px solid var(--border);border-radius:9px;background:#0c1423ed;backdrop-filter:blur(22px);z-index:6}
+  .left-rail{left:max(12px,env(safe-area-inset-left));top:calc(76px + env(safe-area-inset-top));width:min(300px,calc(100vw - 24px));max-height:calc(100dvh - 170px - env(safe-area-inset-top) - env(safe-area-inset-bottom));padding:14px 16px;border:1px solid var(--border);border-radius:9px;background:#0c1423ed;backdrop-filter:blur(22px);z-index:6}
   .panel-toggle{min-height:44px;padding-bottom:8px}.panel-content .intro h1{font-size:27px;line-height:1.5;margin:8px 0 10px}.panel-content .intro p{font-size:11px;line-height:1.8}
   .left-rail .community-index{position:static;display:block;overflow:visible;margin-top:22px;padding:0}.community-index .section-caption{display:flex;margin-bottom:10px}.community-index #clusterList{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}.community-index .cluster-item{width:100%;min-height:44px;border-radius:6px;white-space:normal;justify-content:flex-start}.cluster-name{font-size:11px}
   .left-rail .wander{position:static;display:flex;justify-content:flex-start;width:100%;min-height:44px;margin:16px 0 0;padding:10px 0;border:0;border-top:1px solid var(--border);border-radius:0;background:none}.wander>span:not(:first-child){display:block}.wander>span:last-child{margin-left:auto}.wander small{font-size:9px}
