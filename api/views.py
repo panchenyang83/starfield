@@ -9,7 +9,6 @@ import mimetypes
 import re
 import sys
 import sqlite3
-import threading
 
 from pathlib import Path
 from urllib.parse import quote
@@ -34,9 +33,10 @@ from .validation import NODE_ID, validate_node
 # ones, so login latency does not disclose which accounts exist.
 _DUMMY_HASH = hash_password("unusable-account-" + "x" * 32)
 
-# scrypt is deliberately expensive; cap concurrent hashing per process the way
-# the legacy server did, so a burst of logins cannot exhaust memory.
-AUTH_SLOTS = threading.BoundedSemaphore(2)
+# scrypt is deliberately expensive (32 MiB per hash), so the legacy server ran
+# at most two hashes at once.  That cap is a shared gate now: in-process it was
+# two per gunicorn worker, which is two times the memory the cap exists to
+# bound.  Without Redis it degrades to this process's semaphore.
 
 # The legacy service serialised one "heavy" request per process: full renders,
 # uploads, logins and single-node reads waited up to five seconds for the slot
@@ -73,12 +73,13 @@ def files_service():
 
 @contextlib.contextmanager
 def authenticate():
-    if not AUTH_SLOTS.acquire(blocking=False):
+    handle = gate.AUTH.acquire(timeout=0)
+    if handle is None:
         raise APIError(503, "busy", "正在处理其他登录请求，请稍后重试。", 3)
     try:
         yield
     finally:
-        AUTH_SLOTS.release()
+        gate.AUTH.release(handle)
 
 
 def register(request):

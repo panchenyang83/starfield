@@ -23,6 +23,10 @@ import uuid
 
 HEAVY_LIMIT = 1
 WORKER_LIMIT = 4
+# scrypt costs 32 MiB per hash, so the legacy server ran at most two at once.
+# In-process that cap became two per gunicorn worker, which is why it is a
+# shared gate now as well.
+AUTH_LIMIT = 2
 LEASE_SECONDS = 60
 POLL_SECONDS = 0.05
 # How long an unreachable Redis is skipped before the gate tries it again.
@@ -80,7 +84,7 @@ def configure(backend):
     global _backend
     with _backend_lock:
         _backend = backend
-    for gate in (HEAVY, WORKER):
+    for gate in (AUTH, HEAVY, WORKER):
         gate.reset()
 
 
@@ -190,6 +194,7 @@ class Gate:
             pass  # the lease expires on its own
 
 
+AUTH = Gate("auth", AUTH_LIMIT)
 HEAVY = Gate("heavy", HEAVY_LIMIT)
 WORKER = Gate("worker", WORKER_LIMIT)
 

@@ -152,6 +152,21 @@ class GateTests(unittest.TestCase):
         self.assertEqual(handle[0], "redis")
         unit.release(handle)
 
+    def test_the_auth_gate_bounds_concurrent_hashing(self):
+        # scrypt hashes are 32 MiB each; the legacy server allowed two at once
+        # per process, and gunicorn multiplied that by its worker count.
+        gate.configure(FakeBackend())
+        first = gate.AUTH.acquire(timeout=0)
+        second = gate.AUTH.acquire(timeout=0)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertIsNone(gate.AUTH.acquire(timeout=0))
+        gate.AUTH.release(first)
+        gate.AUTH.release(second)
+        third = gate.AUTH.acquire(timeout=0)
+        self.assertIsNotNone(third)
+        gate.AUTH.release(third)
+
     def test_redis_configured_follows_the_backend(self):
         self.assertFalse(gate.redis_configured())
         gate.configure(FakeBackend())

@@ -232,6 +232,27 @@ class CacheHTTPTests(test_accounts.AccountHTTPTests):
             gate.HEAVY.release(handle)
         self.assertEqual(self.save()[0], 200)
 
+    def test_the_auth_gate_answers_busy_before_hashing(self):
+        self.register()
+        handles = [gate.AUTH.acquire(timeout=0) for _ in range(gate.AUTH_LIMIT)]
+        self.assertTrue(all(handles))
+        try:
+            status, headers, body = self.request(
+                "POST", "/api/auth/login",
+                {"username": "tester_1", "password": "correct horse battery"})
+            self.assertEqual(status, 503, body)
+            self.assertEqual(body, {"error": "正在处理其他登录请求，请稍后重试。",
+                                    "code": "busy"})
+            self.assertEqual(headers["Retry-After"], "3")
+            self.assertEqual(self.request("GET", "/api/health")[0], 200)
+        finally:
+            for handle in handles:
+                gate.AUTH.release(handle)
+        status, _headers, body = self.request(
+            "POST", "/api/auth/login",
+            {"username": "tester_1", "password": "correct horse battery"})
+        self.assertEqual(status, 200, body)
+
     def test_a_redis_outage_degrades_the_gates_and_keeps_serving(self):
         class Down:
             lease = gate.LEASE_SECONDS

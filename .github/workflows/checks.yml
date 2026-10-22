@@ -56,11 +56,12 @@ jobs:
         run: python -m unittest tests.test_gate -v
       - name: Session and graph cache, atomic limits
         run: python -m unittest tests.test_cache_limits -v
-      - name: Redis scripts under real Lua, cached HTTP paths
+      - name: Redis scripts under real Lua, cached HTTP paths, real socket
         run: |
           python -m pip install --quiet fakeredis lupa
           python -m unittest tests.test_redis_lua -v
           python -m unittest tests.test_cache_http -v
+          python -m unittest tests.test_redis_wire -v
       - name: Boot checks
         run: python -m unittest tests.test_startup -v
       - name: Nightly backup script

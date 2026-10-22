@@ -257,6 +257,9 @@ SQLite 版限流靠写锁串行化，多 worker 时每个进程各算一份配�
   `deploy/install_django.sh` 负责，两者的目录与单元互不覆盖，但两个单元不能同时启动。
 - `runserver` / `serve.py` 是单进程入口：没有 gunicorn 的多 worker，也没有 Redis 闸门
   （`WORKER` 只有 4 个线程的 `worker_slots`）。容量与闸门语义只对 systemd 单元成立。
+- 流式响应（文件下载、静态预览）的工作槽在响应头返回时就释放，不覆盖整个传输过程；
+  旧实现是字节发完之后释放。影响仅限“慢速客户端长时间下载”：它占 gunicorn 的线程与
+  连接，但不占共享工作槽；内存仍由分块读取限制，不会因下载放大。
 
 ## 并发与超时
 
@@ -447,7 +450,8 @@ starfield-maintain.timer`。
   `/tools` 两条 `return 404`、`test -x gunicorn`、`verify` 早于 `migrate`、两个 timer 的
   `Persistent=true`），外加 `bash -n` 语法检查。
 - `tests/test_gate.py`：Redis 闸门的租约语义（槽位在 worker 间共享、超时轮询、租约过期、
-  Redis 不可用时关闸而不是 500），以及无 Redis 时的进程内退回。
+  Redis 不可用时降级为进程内闸门而不是 503 / 500，恢复后自动回到 Redis），
+  以及无 Redis 时的进程内退回。
 - `tests/test_startup.py`：`assert_ready()` 对未迁移库/缺后续迁移的库拒绝启动、对已迁移库
   放行；`configure_site()` 读 `STARFIELD_ORIGIN` / `STARFIELD_INSECURE`。
 - `tests/test_cache_limits.py`：用进程内 Redis 替身跑会话/星图缓存的命中、墓碑遮罩、
@@ -462,6 +466,12 @@ starfield-maintain.timer`。
   `/api/session` 的 node 变 `null`、注册第 6 次 429 且 `rate_limits` 表仍为空、
   占满工作槽得到 503 overloaded、占满重槽时写请求 503 busy 而 `/api/health` 与
   `/api/nodes` 仍 200、Redis 故障时闸门降级与缓存退回但请求照常成功。
+- `tests/test_redis_wire.py`：**走真实 socket 与 RESP 协议**（`fakeredis.TcpFakeServer`
+  起一个监听端口，生产代码用自己的 `redis.Redis.from_url()` 连接）：限流脚本经
+  `EVAL` 往返后计数、拒绝前不自增、桶 TTL 与窗口一致；重槽跨连接可见、中断的租约
+  过期回收；缓存键经 socket 往返；**两个子进程**各自取重槽并记录“同时持有者”计数
+  （脚本不原子时会出现 2 → 子进程以 1 退出），验证跨进程互斥；连不上端口时闸门降级、
+  缓存当未命中、限流退回 SQLite。
 - `tests/test_backup_script.py`：`deploy/backup.sh` 用真实旧库跑一遍——副本可打开且数据完整、
   `0600`、`files/` 快照、按保留份数清理、库不存在时失败而不是写空副本。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
@@ -469,7 +479,8 @@ starfield-maintain.timer`。
 CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
 `django` job 安装 `requirements.txt` 后依次运行 `manage.py check`、migration 漂移
 检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、缓存与限流用例、
-真 Lua 脚本用例与「缓存开启下的契约复跑」（`pip install fakeredis lupa`，仅该步骤安装）、
+真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例
+（`pip install fakeredis lupa`，仅该步骤安装）、
 部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本用例、`starfield/serve.py` 的
 真实启动探针（含 `Server` 头与尾斜杠 404）以及 gunicorn 的生产路径探针，
 最后接管既有库：造一个旧实现的库，先 `verify_legacy_schema` 再 `--fake-initial`，
