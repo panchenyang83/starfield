@@ -13,14 +13,17 @@ import pathlib
 BASE_DIR = pathlib.Path(__file__).resolve().parents[1]
 
 # Never protects a secret: the API does not use Django's signing framework
-# (sessions, CSRF and messages are implemented by api.middleware).  The value
-# only satisfies Django's system checks.
+# (sessions and CSRF are implemented by api.http and api.views).  The value
+# only satisfies Django's system checks; set STARFIELD_DJANGO_SECRET anyway so
+# a later feature cannot start relying on the public default.
 SECRET_KEY = os.environ.get("STARFIELD_DJANGO_SECRET", "starfield-does-not-use-django-signing")
 
 DEBUG = False
 
-# Nginx forwards the public host.  Request origin is validated by our own
-# middleware against STARFIELD_ORIGIN, which is stricter than this list.
+# Nginx forwards the public host.  Host headers are not the security boundary
+# here: every state-changing request is checked against the configured Origin
+# (api.http.read_body) plus the X-CSRF-Token header, and the service only binds
+# a loopback address behind the proxy.
 ALLOWED_HOSTS = ["*"]
 
 INSTALLED_APPS = ["api.apps.ApiConfig"]

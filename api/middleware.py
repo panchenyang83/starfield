@@ -1,5 +1,9 @@
-"""Response headers that the API contract requires on every response."""
-from django.http import JsonResponse
+"""Response headers that the API contract requires on every response.
+
+The views set these themselves where the answer is not JSON (file downloads,
+the static preview, the operator panel), so the middleware only fills in what
+is missing instead of overwriting a view's own cache policy.
+"""
 
 
 class SecurityHeadersMiddleware:
@@ -8,7 +12,8 @@ class SecurityHeadersMiddleware:
 
     def __call__(self, request):
         response = self.get_response(request)
-        if isinstance(response, JsonResponse):
+        if "Cache-Control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
+        if "X-Content-Type-Options" not in response.headers:
             response.headers["X-Content-Type-Options"] = "nosniff"
         return response
