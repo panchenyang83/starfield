@@ -91,14 +91,20 @@ class HardeningHTTPTests(test_accounts.AccountHTTPTests):
 
     def test_heavy_route_answers_busy_when_another_large_request_runs(self):
         self.register()
-        self.assertTrue(api_views.HEAVY_SLOTS.acquire(blocking=False))
+        # The heavy slot moved into starfield.gate: a Redis lease under
+        # gunicorn, the in-process semaphore everywhere else.
+        from starfield import gate
+
+        self.assertFalse(gate.redis_configured())
+        slot = gate.HEAVY.acquire()
+        self.assertIsNotNone(slot)
         saved = api_views.HEAVY_TIMEOUT
         api_views.HEAVY_TIMEOUT = 0.05
         try:
             status, headers, body = self.save(revision=None)
         finally:
             api_views.HEAVY_TIMEOUT = saved
-            api_views.HEAVY_SLOTS.release()
+            gate.HEAVY.release(slot)
         self.assertEqual(status, 503)
         self.assertEqual(body["code"], "busy")
         self.assertEqual(body["error"], "服务正在处理较大的星系，请稍后重试。")
@@ -185,6 +191,76 @@ class RequestHardeningTests(unittest.TestCase):
                      "CONTENT_LENGTH": "2", "REMOTE_ADDR": "127.0.0.1"})
         self.assertEqual(api_http.read_body(tiny), ({}, None))
 
+
+class WorkerGateMiddlewareTests(unittest.TestCase):
+    """GateMiddleware is the Redis-backed replacement for worker_slots."""
+
+    def setUp(self):
+        from django.test import RequestFactory
+        from starfield import gate
+
+        self.factory = RequestFactory()
+        self.gate = gate
+        gate.configure(None)
+
+    def tearDown(self):
+        self.gate.configure(None)
+
+    @staticmethod
+    def backend():
+        class Fake:
+            def __init__(self):
+                self.slots = []
+
+            def acquire(self, name, token, limit, now):
+                if len(self.slots) >= limit:
+                    return False
+                self.slots.append(token)
+                return True
+
+            def release(self, name, token):
+                self.slots = [item for item in self.slots if item != token]
+
+        return Fake()
+
+    def call(self, request):
+        from api.middleware import GateMiddleware
+        return GateMiddleware(lambda _request: __import__("django").http.JsonResponse({"ok": True}))(request)
+
+    def test_without_redis_the_gate_never_refuses(self):
+        response = self.call(self.factory.get("/api/health"))
+        self.assertEqual(response.status_code, 200)
+
+    def test_a_fifth_concurrent_request_is_refused_with_overloaded(self):
+        from api.middleware import GateMiddleware
+
+        self.gate.configure(self.backend())
+        held = [self.gate.WORKER.acquire() for _ in range(4)]
+        self.assertTrue(all(held))
+        try:
+            response = GateMiddleware(lambda _request: None)(self.factory.get("/api/health"))
+        finally:
+            for handle in held:
+                self.gate.WORKER.release(handle)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response["Retry-After"], "3")
+        self.assertEqual(json.loads(response.content)["code"], "overloaded")
+
+    def test_a_released_slot_is_reusable(self):
+        import django.http
+        from api.middleware import GateMiddleware
+
+        self.gate.configure(self.backend())
+        held = [self.gate.WORKER.acquire() for _ in range(4)]
+        self.gate.WORKER.release(held.pop())
+        try:
+            response = GateMiddleware(
+                lambda _request: django.http.JsonResponse({"ok": True})
+            )(self.factory.get("/api/health"))
+        finally:
+            for handle in held:
+                self.gate.WORKER.release(handle)
+        self.assertEqual(response.status_code, 200)
 
 if __name__ == "__main__":
     unittest.main()

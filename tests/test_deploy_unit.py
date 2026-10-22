@@ -1,72 +1,245 @@
+"""The deployment files are the only description of production; pin them.
+
+Nginx proxies /api/ to 127.0.0.1:8091, so the unit, the gunicorn config, the
+switch script and the installer have to agree on that port, on the venv, and
+on which unit owns the socket.  These are static assertions on purpose: they
+run in the job that has no systemd and no Nginx.
+"""
+import os
 import pathlib
+import shutil
+import subprocess
+import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-UNIT = ROOT / "deploy" / "starfield-django.service"
-SWITCH = ROOT / "deploy" / "switch_to_django.sh"
-INSTALL = ROOT / "deploy" / "install.sh"
+DEPLOY = ROOT / "deploy"
+UNIT = DEPLOY / "starfield-django.service"
+SWITCH = DEPLOY / "switch_to_django.sh"
+INSTALL_LEGACY = DEPLOY / "install.sh"
+INSTALL = DEPLOY / "install_django.sh"
+BACKUP_SERVICE = DEPLOY / "starfield-backup.service"
+BACKUP_TIMER = DEPLOY / "starfield-backup.timer"
+MAINTAIN_SERVICE = DEPLOY / "starfield-maintain.service"
+MAINTAIN_TIMER = DEPLOY / "starfield-maintain.timer"
+REDIS_UNIT = DEPLOY / "redis-starfield.service"
+REDIS_CONF = DEPLOY / "redis-starfield.conf"
+NGINX_HTTP = DEPLOY / "nginx-http.conf"
+NGINX_API = DEPLOY / "nginx-api.conf"
+GUNICORN = ROOT / "starfield" / "gunicorn_conf.py"
+
+
+def text(path):
+    return path.read_text(encoding="utf-8")
 
 
 class DeployUnitTests(unittest.TestCase):
     """The unit is the only description of how production starts the API."""
 
-    def test_unit_starts_the_production_runner_on_the_nginx_port(self):
-        text = UNIT.read_text(encoding="utf-8")
-        start = [line for line in text.splitlines() if line.startswith("ExecStart=")]
+    def test_unit_starts_gunicorn_on_the_nginx_port(self):
+        body = text(UNIT)
+        start = [line for line in body.splitlines() if line.startswith("ExecStart=")]
         self.assertEqual(len(start), 1)
-        self.assertIn("/starfield/serve.py", start[0])
-        self.assertIn("--host 127.0.0.1", start[0])
-        self.assertIn("--port 8091", start[0])
-        self.assertIn("--origin https://star.wmmath.xin", start[0])
+        self.assertIn("gunicorn starfield.wsgi:application", start[0])
+        self.assertIn("--config /opt/starfield/current/starfield/gunicorn_conf.py", start[0])
+        # The unit runs the WSGI app now; serve.py remains only for local use.
+        self.assertNotIn("serve.py", start[0])
         # --dev would drop Secure cookies and the HTTPS origin requirement.
         self.assertNotIn("--dev", start[0])
 
+    def test_gunicorn_config_matches_the_proxy_and_scales_with_the_box(self):
+        import importlib
+
+        from starfield import gunicorn_conf
+
+        def load(**env):
+            keys = ("STARFIELD_BIND", "STARFIELD_PORT", "STARFIELD_WORKERS",
+                    "STARFIELD_THREADS")
+            saved = {key: os.environ.get(key) for key in keys}
+            for key in keys:
+                os.environ.pop(key, None)
+            os.environ.update(env)
+            try:
+                return importlib.reload(gunicorn_conf)
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+        try:
+            conf = load()
+            self.assertEqual(conf.bind, "127.0.0.1:8091")
+            self.assertEqual(conf.worker_class, "gthread")
+            self.assertTrue(2 <= conf.workers <= 4, conf.workers)
+            self.assertEqual(conf.threads, 4)
+            # A forked SQLite connection is a file handle shared with the master.
+            self.assertFalse(conf.preload_app)
+            self.assertEqual(conf.forwarded_allow_ips, "127.0.0.1")
+            # Every knob is pinnable from the environment file.
+            pinned = load(STARFIELD_WORKERS="7", STARFIELD_THREADS="2",
+                          STARFIELD_PORT="9000")
+            self.assertEqual(pinned.bind, "127.0.0.1:9000")
+            self.assertEqual(pinned.workers, 7)
+            self.assertEqual(pinned.threads, 2)
+        finally:
+            load()
+
     def test_unit_adopts_the_legacy_database_before_starting(self):
-        text = UNIT.read_text(encoding="utf-8")
-        pre = [line for line in text.splitlines() if line.startswith("ExecStartPre=")]
-        self.assertTrue(any("test -x" in line for line in pre), pre)
+        body = text(UNIT)
+        pre = [line for line in body.splitlines() if line.startswith("ExecStartPre=")]
+        self.assertTrue(any("test -x /opt/starfield/venv/bin/gunicorn" in line for line in pre), pre)
         self.assertTrue(any("--fake-initial" in line for line in pre), pre)
         self.assertTrue(any("verify_legacy_schema" in line for line in pre), pre)
         # verify_legacy_schema needs the nine tables, so the fake adopt runs first.
-        self.assertLess(text.index("--fake-initial"), text.index("verify_legacy_schema"))
+        self.assertLess(body.index("--fake-initial"), body.index("verify_legacy_schema"))
 
     def test_unit_keeps_the_hardening_settings(self):
-        text = UNIT.read_text(encoding="utf-8")
+        body = text(UNIT)
         for setting in ["NoNewPrivileges=true", "ProtectSystem=strict",
                         "ProtectHome=true", "PrivateTmp=true",
                         "ReadWritePaths=/var/lib/starfield", "UMask=0077",
-                        "Restart=on-failure", "StartLimitBurst=3"]:
-            self.assertIn(setting, text, setting)
+                        "Restart=on-failure", "StartLimitBurst=3",
+                        "EnvironmentFile=-/etc/starfield/starfield.env",
+                        # The host size is not fixed yet.
+                        "MemoryMax=50%"]:
+            self.assertIn(setting, body, setting)
+
+    def test_unit_starts_after_its_redis_instance(self):
+        body = text(UNIT)
+        self.assertIn("redis-starfield.service", body)
+        # The private instance, never the distribution-wide one.
+        self.assertNotIn("Wants=redis-server.service", body)
 
     def test_switch_script_moves_the_same_port_between_the_two_units(self):
-        text = SWITCH.read_text(encoding="utf-8")
-        self.assertIn("systemctl disable starfield-api", text)
-        self.assertIn("systemctl enable starfield-django", text)
-        self.assertIn("http://127.0.0.1:8091/api/health", text)
+        body = text(SWITCH)
+        self.assertIn("systemctl disable starfield-api", body)
+        self.assertIn("systemctl enable starfield-django", body)
+        self.assertIn("http://127.0.0.1:8091/api/health", body)
         # The migration steps are the ones the unit also runs, in the same order.
-        self.assertIn("verify_legacy_schema", text)
-        self.assertIn("migrate --fake-initial", text)
-        self.assertLess(text.index("verify_legacy_schema"),
-                        text.index("systemctl enable starfield-django"))
+        self.assertIn("verify_legacy_schema", body)
+        self.assertIn("migrate --fake-initial", body)
+        self.assertLess(body.index("verify_legacy_schema"),
+                        body.index("systemctl enable starfield-django"))
         # A failed switch must put the legacy service back on the port.
-        self.assertIn("rollback()", text)
-        self.assertIn("systemctl enable --now starfield-api", text)
+        self.assertIn("rollback()", body)
+        self.assertIn("systemctl enable --now starfield-api", body)
+
+    def test_switch_script_refuses_a_venv_without_gunicorn(self):
+        body = text(SWITCH)
+        self.assertIn("$venv/bin/gunicorn", body)
+        self.assertIn("deploy/install_django.sh", body)
+        # The timers execute scripts from the release directory.
+        self.assertIn("release_dir/deploy", body)
 
     def test_switch_script_and_unit_agree_on_the_default_venv(self):
-        self.assertIn("/opt/starfield/venv/bin/python", UNIT.read_text(encoding="utf-8"))
-        text = SWITCH.read_text(encoding="utf-8")
-        self.assertIn('STARFIELD_VENV:-/opt/starfield/venv', text)
+        self.assertIn("/opt/starfield/venv/bin/python", text(UNIT))
+        body = text(SWITCH)
+        self.assertIn("STARFIELD_VENV:-/opt/starfield/venv", body)
         # The unit hard-codes the venv, so the switch has to rewrite it.
-        self.assertIn("sed", text)
-        self.assertIn("/opt/starfield/venv", text)
+        self.assertIn("sed", body)
+        self.assertIn("/opt/starfield/venv", body)
 
-    def test_install_script_refuses_to_fight_over_the_port(self):
-        text = INSTALL.read_text(encoding="utf-8")
-        self.assertIn("starfield-django", text)
-        self.assertIn("正在占用 8091", text)
+    def test_legacy_install_script_refuses_to_fight_over_the_port(self):
+        body = text(INSTALL_LEGACY)
+        self.assertIn("starfield-django", body)
+        self.assertIn("正在占用 8091", body)
         # Backing up the other unit keeps a rollback honest.
-        self.assertIn('backup_dir/starfield-django.service', text)
+        self.assertIn("backup_dir/starfield-django.service", body)
 
+    def test_installer_wires_up_every_unit_and_timer(self):
+        body = text(INSTALL)
+        for unit in ["starfield-django.service", "starfield-backup.service",
+                     "starfield-backup.timer", "starfield-maintain.service",
+                     "starfield-maintain.timer"]:
+            self.assertIn(unit, body, unit)
+        self.assertIn("redis-starfield.service", body)
+        # The env file holds the Redis password: root only.
+        self.assertIn("chmod 0600 \"$ENV_FILE\"", body)
+        self.assertIn("--with-redis", body)
+        # Nginx is copied, never edited in place.
+        self.assertIn("/etc/nginx/snippets", body)
+        self.assertIn("nginx -t", body)
+
+    def test_backup_timer_runs_the_release_backup_script(self):
+        service = text(BACKUP_SERVICE)
+        self.assertIn("ExecStart=/opt/starfield/current/deploy/backup.sh", service)
+        self.assertIn("User=starfield", service)
+        self.assertIn("ReadWritePaths=/var/backups/starfield /var/lib/starfield", service)
+        self.assertIn("ProtectSystem=strict", service)
+        timer = text(BACKUP_TIMER)
+        self.assertIn("OnCalendar=daily", timer)
+        # Missed runs catch up after downtime.
+        self.assertIn("Persistent=true", timer)
+
+    def test_maintenance_timer_runs_the_optimize_command(self):
+        service = text(MAINTAIN_SERVICE)
+        self.assertIn("manage.py optimize_database", service)
+        self.assertIn("User=starfield", service)
+        timer = text(MAINTAIN_TIMER)
+        self.assertIn("OnCalendar=weekly", timer)
+        self.assertIn("Persistent=true", timer)
+
+    def test_nginx_limits_requests_before_django_sees_them(self):
+        http = text(NGINX_HTTP)
+        self.assertIn("limit_req_zone $binary_remote_addr zone=starfield_api", http)
+        self.assertIn("limit_conn_zone $binary_remote_addr zone=starfield_conn", http)
+        self.assertIn("server_tokens off", http)
+        api = text(NGINX_API)
+        self.assertIn("limit_req zone=starfield_api", api)
+        self.assertIn("limit_req_status 503", api)
+        self.assertIn("limit_conn starfield_conn", api)
+        self.assertIn("proxy_pass http://127.0.0.1:8091", api)
+        self.assertIn("client_body_timeout 15s", api)
+        self.assertIn('add_header Referrer-Policy "no-referrer" always', api)
+        self.assertIn('add_header X-Frame-Options "DENY" always', api)
+
+    def test_nginx_denies_the_operator_panel(self):
+        api = text(NGINX_API)
+        self.assertIn("location ^~ /tools/ {", api)
+        self.assertIn("location = /tools {", api)
+        # Both locations must answer 404, not proxy and not authenticate.
+        blocks = api.split("location ")[1:]
+        tools = [block for block in blocks if "/tools" in block.split("{")[0]]
+        self.assertEqual(len(tools), 2, tools)
+        for block in tools:
+            self.assertIn("return 404;", block)
+            self.assertNotIn("proxy_pass", block)
+
+    def test_redis_instance_is_private_and_never_evicts_leases(self):
+        conf = text(REDIS_CONF)
+        self.assertIn("bind 127.0.0.1", conf)
+        self.assertIn("port 6380", conf)
+        self.assertIn("requirepass __STARFIELD_REDIS_PASSWORD__", conf)
+        # noeviction: a year of uptime must not silently free a live lease.
+        self.assertIn("maxmemory-policy noeviction", conf)
+        self.assertIn('save ""', conf)
+        unit = text(REDIS_UNIT)
+        self.assertIn("User=redis", unit)
+        self.assertIn("/etc/redis/starfield.conf", unit)
+        self.assertIn("ReadWritePaths=/var/lib/redis/starfield", unit)
+
+    def test_shell_scripts_parse(self):
+        if shutil.which("bash") is None:
+            self.skipTest("no bash to syntax-check the scripts")
+        # The sandbox can block spawning the shell itself; that is an
+        # environment limit, not a broken script (CI runs this for real).
+        try:
+            probe = subprocess.run(["bash", "-n", str(DEPLOY / "backup.sh")],
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=60)
+        except (PermissionError, OSError) as error:
+            self.skipTest("cannot spawn bash here: %s" % (error,))
+        if probe.returncode not in (0, 2):
+            self.skipTest("bash is not usable here")
+        for script in (INSTALL, INSTALL_LEGACY, SWITCH, DEPLOY / "backup.sh"):
+            with self.subTest(script=script.name):
+                result = subprocess.run(["bash", "-n", str(script)],
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE, timeout=60)
+                self.assertEqual(result.returncode, 0,
+                                 result.stderr.decode("utf-8", "replace"))
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,20 @@
+[Unit]
+Description=Starfield SQLite maintenance (WAL checkpoint, planner statistics)
+
+[Service]
+Type=oneshot
+User=starfield
+Group=starfield
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3
+WorkingDirectory=/opt/starfield/current
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/starfield
+ReadOnlyPaths=/opt/starfield
+# VACUUM is deliberately not run here: it needs free space equal to the
+# database and takes the write lock for its whole duration.
+ExecStart=/opt/starfield/venv/bin/python /opt/starfield/current/manage.py optimize_database

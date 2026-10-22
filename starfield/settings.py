@@ -39,7 +39,12 @@ TEMPLATES = [{
     "OPTIONS": {"autoescape": True},
 }]
 
-MIDDLEWARE = ["api.middleware.SecurityHeadersMiddleware"]
+# SecurityHeaders is outermost so the 503 written by the gate still carries the
+# contract headers; the gate itself only acts when the slots live in Redis.
+MIDDLEWARE = [
+    "api.middleware.SecurityHeadersMiddleware",
+    "api.middleware.GateMiddleware",
+]
 
 ROOT_URLCONF = "starfield.urls"
 WSGI_APPLICATION = "starfield.wsgi.application"

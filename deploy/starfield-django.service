@@ -1,6 +1,9 @@
 [Unit]
-Description=Starfield Django API
-After=network.target
+Description=Starfield Django API (gunicorn)
+After=network.target redis-starfield.service
+# Redis is only needed when the gates are shared; if it is installed and the
+# unit is enabled the ordering above applies, otherwise systemd ignores it.
+Wants=redis-starfield.service
 # A crash loop that cannot start (bad schema, wrong venv) should stop here and
 # stay stopped instead of restarting forever.
 StartLimitIntervalSec=60
@@ -14,15 +17,21 @@ WorkingDirectory=/opt/starfield/current
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 Environment=STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3
+Environment=STARFIELD_ORIGIN=https://star.wmmath.xin
+# Optional: STARFIELD_REDIS_URL (shared gates), STARFIELD_TOOLS_TOKEN,
+# STARFIELD_WORKERS / STARFIELD_THREADS (capacity), STARFIELD_DJANGO_SECRET.
+EnvironmentFile=-/etc/starfield/starfield.env
 # --fake-initial adopts a database left behind by backend/server.py; on a
 # pristine file it simply creates the schema, and afterwards it is a no-op.
 # verify_legacy_schema runs second on purpose: it needs the nine tables to
 # exist, and it then refuses to start when the adopted schema drifted from
 # api/models.py (Django's fake-initial alone only checks table names).
-ExecStartPre=/usr/bin/test -x /opt/starfield/venv/bin/python
+ExecStartPre=/usr/bin/test -x /opt/starfield/venv/bin/gunicorn
 ExecStartPre=/opt/starfield/venv/bin/python /opt/starfield/current/manage.py migrate --fake-initial --noinput
 ExecStartPre=/opt/starfield/venv/bin/python /opt/starfield/current/manage.py verify_legacy_schema
-ExecStart=/opt/starfield/venv/bin/python /opt/starfield/current/starfield/serve.py --host 127.0.0.1 --port 8091 --origin https://star.wmmath.xin
+# Capacity comes from starfield/gunicorn_conf.py: workers from the CPU count
+# (2..4), four threads each, recycled after 2000 requests.
+ExecStart=/opt/starfield/venv/bin/gunicorn starfield.wsgi:application --config /opt/starfield/current/starfield/gunicorn_conf.py
 StateDirectory=starfield
 StateDirectoryMode=0750
 UMask=0077
@@ -32,12 +41,13 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/starfield
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-MemoryMax=256M
+# The host size is not fixed yet: half of physical RAM, whatever the box has.
+MemoryMax=50%
 TasksMax=64
 LimitNOFILE=1024
 Restart=on-failure
 RestartSec=3
-TimeoutStopSec=15
+TimeoutStopSec=20
 
 [Install]
 WantedBy=multi-user.target

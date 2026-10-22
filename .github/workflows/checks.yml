@@ -52,6 +52,12 @@ jobs:
         run: python -m unittest tests.test_db_tuning -v
       - name: Deployment unit
         run: python -m unittest tests.test_deploy_unit -v
+      - name: Shared request gates
+        run: python -m unittest tests.test_gate -v
+      - name: Boot checks
+        run: python -m unittest tests.test_startup -v
+      - name: Nightly backup script
+        run: python -m unittest tests.test_backup_script -v
       - name: Production runner smoke test
         env:
           STARFIELD_DATABASE: ${{ github.workspace }}/var/serve-smoke.sqlite3
@@ -66,6 +72,25 @@ jobs:
           curl -sI http://127.0.0.1:8099/api/health | grep -qi '^Server: StarfieldAPI'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8099/nope)" = 404
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8099/api/health/)" = 404
+          kill "$runner"
+      - name: Gunicorn production path
+        env:
+          STARFIELD_DATABASE: ${{ github.workspace }}/var/gunicorn-smoke.sqlite3
+          STARFIELD_PORT: '8098'
+          STARFIELD_WORKERS: '2'
+          STARFIELD_THREADS: '2'
+        run: |
+          python manage.py migrate --noinput
+          gunicorn starfield.wsgi:application --config starfield/gunicorn_conf.py &
+          runner=$!
+          for _ in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:8098/api/health > /dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:8098/api/health | grep -q '"ok":true'
+          # The operator panel is off unless asked for, and Nginx denies it anyway.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8098/tools)" = 404
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8098/api/health/)" = 404
           kill "$runner"
       - name: Adopt an existing database
         run: |

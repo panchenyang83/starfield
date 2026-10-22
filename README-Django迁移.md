@@ -14,6 +14,7 @@
 | 4 | `feature/django-tools` | 并发闸门、读超时、慢请求防护；`/tools` 运维面板；旧库结构校验 | 已提交 PR |
 | 4b | `feature/django-tools` | 传输层对齐（HTTP/1.1、`Content-Length`、拒重复头）、`0002` 索引迁移、SECRET_KEY 托管、一键切换脚本 | 已提交 PR |
 | 4c | `feature/django-db-tuning` | `0003` 性能索引、SQLite PRAGMA 调优、星图列表批量化（N+1 → 2 次查询）、限流 upsert、`optimize_database` 维护命令 | 已提交 PR |
+| 5 | `feature/django-production` | gunicorn 多进程、Redis 共享闸门、Nginx 边缘限流与 `/tools` 拒绝、备份/维护 timer、安装脚本 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -22,11 +23,15 @@
 
 ```
 manage.py                        Django 管理入口
-requirements.txt                 依赖（目前只有 Django 5.2 LTS）
+requirements.txt                 依赖：Django 5.2 LTS、gunicorn、redis
 starfield/settings.py            无 auth/session/admin/staticfiles 的精简配置
-starfield/serve.py               生产入口：wsgiref 多线程承载 Django WSGI
+starfield/serve.py               单进程入口（wsgiref）：本地开发与应急，不需要 gunicorn
 starfield/testing.py             契约测试用的真 HTTP 服务器工厂
-starfield/server.py              生产用的 wsgiref 服务器与请求处理器
+starfield/server.py              wsgiref 服务器与请求处理器（serve.py 与测试共用）
+starfield/wsgi.py                WSGI 入口，gunicorn 加载它
+starfield/gunicorn_conf.py       生产容量参数（workers/threads/超时/日志），按 CPU 自适应
+starfield/gate.py                跨进程闸门：Redis 租约，无 Redis 时退回进程内信号量
+starfield/startup.py             启动检查：迁移是否补齐、Origin 与 Secure 取自哪里
 starfield/secret_key.py          SECRET_KEY 的来源（环境变量或 0600 文件）
 api/models.py                    9 张表（表名、列名与旧库一致）
 api/http.py                      请求信封校验与 JSON 响应
@@ -44,8 +49,15 @@ api/tool_assets/                 仓库自带的 htmx.min.js / alpine.min.js
 api/management/commands/verify_legacy_schema.py  接管前的旧库结构校验
 api/management/commands/optimize_database.py    维护：WAL 检查点、Planner 统计、可选 VACUUM
 templates/tools/                 面板模板（服务端渲染，无前端构建）
-deploy/starfield-django.service  新的 systemd 单元（端口与旧单元相同）
+deploy/starfield-django.service  新的 systemd 单元（gunicorn，端口与旧单元相同）
+deploy/install_django.sh         安装脚本：用户、目录、venv、单元、timer、Nginx 片段
 deploy/switch_to_django.sh       从旧单元切到新单元（带备份与自动回滚）
+deploy/nginx-http.conf           http{} 片段：limit_req/limit_conn 两个 zone、server_tokens
+deploy/nginx-api.conf            server{} 片段：限流、转发头、拒绝 /tools
+deploy/backup.sh                 在线备份（sqlite3 backup API + files/ 硬链接快照）
+deploy/starfield-backup.{service,timer}    每日备份 timer
+deploy/starfield-maintain.{service,timer}  每周 optimize_database timer
+deploy/redis-starfield.{service,conf}      独立 Redis 实例（127.0.0.1:6380，带密码）
 backend/                         旧实现，阶段 3 之后仍可用于回滚
 ```
 
@@ -104,8 +116,11 @@ Django 要求 `SECRET_KEY`，但本服务的会话与 CSRF 都在 `api/http.py`�
 ## 依赖约定
 
 旧文档中“不需要 pip 依赖”只描述 `backend/` 旧服务。Django 服务需要
-Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依赖，
-生产入口 `starfield/serve.py` 仍然只用标准库（`wsgiref`），不引入 gunicorn。
+Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`redis`。
+
+两者都是可选的运行期依赖：`starfield/serve.py` 只用标准库，不装 gunicorn 也能跑；
+`redis` 只在设置了 `STARFIELD_REDIS_URL` 时才被导入，没装或连不上时闸门自动退回
+进程内信号量。`requirements.txt` 里装它们是为了生产单元能直接启动、CI 能验证这条路径。
 
 ## 接口（阶段 3 已全部由 Django 实现）
 
@@ -189,8 +204,10 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
   9 条会话，Django 用 `-created_at, -token_hash`。只有在同一秒内登录超过 9 次时，
   被踢掉的设备可能不同，HTTP 层观察不到。
 - `deploy/install.sh` 仍只部署旧 `backend/` 与 `starfield-api.service`；它现在会检测
-  `starfield-django` 是否在跑并拒绝抢 8091 端口。切换到 Django 用
-  `deploy/switch_to_django.sh`，两个单元不能同时启动。
+  `starfield-django` 是否在跑并拒绝抢 8091 端口。Django 侧的系统依赖由阶段 5 的
+  `deploy/install_django.sh` 负责，两者的目录与单元互不覆盖，但两个单元不能同时启动。
+- `runserver` / `serve.py` 是单进程入口：没有 gunicorn 的多 worker，也没有 Redis 闸门
+  （`WORKER` 只有 4 个线程的 `worker_slots`）。容量与闸门语义只对 systemd 单元成立。
 
 ## 并发与超时
 
@@ -201,13 +218,28 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
   `503 {"error":"服务繁忙，请稍后再试。","code":"overloaded"}` 与 `Retry-After: 3`，
   而不是无限拉起线程。拒绝时会先把客户端已发出的字节读掉再关闭连接，否则
   Windows 会发 RST，客户端看到的是连接被重置而不是 503。
-- **重请求闸门** `api/views.py` 的 `HEAVY_SLOTS`（1 个槽、最多等 5 秒）：`PUT`、
+- **重请求闸门** `starfield/gate.py` 的 `HEAVY`（1 个槽、最多等 5 秒）：`PUT`、
   `/api/session`、登录/改密、`/api/spaces/*`、`/api/uploads/*`、
   `GET /api/nodes/<id>` 需要它；拿不到槽返回
   `503 {"error":"服务正在处理较大的星系，请稍后重试。","code":"busy"}`。
 - **读正文超时**：每个连接 15 秒（`REQUEST_TIMEOUT`），超时返回
   `408 {"error":"提交超时，请重试。","code":"timeout"}`；`Content-Length` 只接受
   ASCII 数字，其余一律 400。
+
+### 多进程下的共享闸门（阶段 5）
+
+上面两道闸门原本是进程内信号量。gunicorn 会起多个 worker，进程内的槽彼此不可见：
+两个 worker 可以各自放行一个重请求，闸门保护 SQLite 写锁的意义就没了。所以设置
+`STARFIELD_REDIS_URL` 后，槽位改存 Redis（`starfield/gate.py`）：
+
+- 每次取槽是一个 Lua 脚本：先清掉过期租约、再数活着的租约、最后写入自己的租约，
+  两步之间不会被别的 worker 插进来。
+- 租约 `LEASE_SECONDS=60`：worker 被 kill 时槽不会永久占死，60 秒后自动失效。
+- Redis 连不上或超时一律**关闭闸门**（返回 `None` → 503），不会退化成“随便进”。
+- 没配 Redis 时行为与单进程完全一致（开发、契约测试、应急单进程部署）。
+- 工作线程闸门 `WORKER`（4 个槽）由 `api/middleware.GateMiddleware` 执行，只在配置了
+  Redis 时生效，拒绝时仍是 `503 {"code":"overloaded"}` + `Retry-After: 3`；
+  单进程入口 `starfield/serve.py` 沿用 `starfield/server.py` 里的 `worker_slots`。
 
 数据库连接池不在进程内共享；Django 的 `sqlite3` 错误统一翻译成
 `503 {"code":"storage"}`，不会漏成 500。
@@ -224,6 +256,15 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
     STARFIELD_TOOLS=1 STARFIELD_TOOLS_TOKEN=... \
       .venv/bin/python starfield/serve.py --tools ...
 
+生产不这样用。gunicorn 下 Nginx 对 `/tools` 与 `/tools/` 直接 `return 404`，公网拿不到
+任何响应体；运维通过 SSH 隧道访问回环上的 gunicorn：
+
+    ssh -N -L 8091:127.0.0.1:8091 star@star.wmmath.xin
+    # 然后浏览器打开 http://127.0.0.1:8091/tools?token=...
+
+`/etc/starfield/starfield.env` 里放 `STARFIELD_TOOLS=1` 与 `STARFIELD_TOOLS_TOKEN`。
+两条都设了面板才启用；nginx 的 404 是第二道，不替代令牌。
+
 - 面板只读：只跑 `PRAGMA`、`COUNT(*)` 与 `LIMIT` 查询，没有任何写入口。
 - HTTPS 模式下除环境变量外还要求令牌：`?token=...` 或 `X-Tools-Token` 头，
   用 `hmac.compare_digest` 比较；没设令牌则整个面板 404。
@@ -231,20 +272,80 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
   `CSP: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'`。
 - 用户名在页面上打码（`op************`），不显示哈希、Cookie 或节点正文。
 
-## 部署切换
+## 部署（阶段 5）
 
-单元文件端口与旧单元相同（`127.0.0.1:8091`），所以 Nginx 片段不需要改动。推荐用脚本，
-它把“备份 → 校验 → 接管 → 切换 → 探活 → 失败自动回滚”一次做完：
+生产是 `Nginx → gunicorn(127.0.0.1:8091) → Django WSGI → SQLite`。安装与切换分成两步，
+因为安装会改系统（用户、目录、单元、Nginx 片段），切换会碰数据库与端口。
 
-    # 1. 准备解释器；旧服务不装依赖，所以单独一个 venv
-    sudo python3 -m venv /opt/starfield/venv
-    sudo /opt/starfield/venv/bin/pip install -r requirements.txt
-    # 2. 在仓库检出里切换（venv 不在默认位置时用 STARFIELD_VENV 指定）
+### 1. 安装
+
+    # 在发布目录（含 manage.py 的检出）里执行
+    sudo deploy/install_django.sh --with-redis
+    # 不想装 Redis 也可以：并发闸门会退化为每个 worker 独立计数
+    sudo deploy/install_django.sh
+
+脚本做的事（都可重复执行）：建 `starfield` 系统用户；建 `/var/lib/starfield`、
+`/var/backups/starfield`；建 `/opt/starfield/venv` 并 `pip install -r requirements.txt`；
+写 `/etc/starfield/starfield.env`（0600）；`--with-redis` 时装 `redis-server` 并生成
+独立实例的配置 `/etc/redis/starfield.conf`（`127.0.0.1:6380`、随机 `requirepass`、
+`maxmemory-policy noeviction`、不落盘）与单元 `redis-starfield.service`；把 5 个
+unit/timer 装进 `/etc/systemd/system` 并启用两个 timer；把两个 Nginx 片段复制到
+`/etc/nginx/snippets/`，**不修改** `nginx.conf`，最后打印需要手工 include 的两行。
+
+### 2. Nginx
+
+`limits.conf` 放 `http{}`（也可直接放 `conf.d/`），`starfield-api.conf` 放
+`star.wmmath.xin` 的 `server{}`：
+
+    include /etc/nginx/snippets/starfield-limits.conf;   # http{}
+    include /etc/nginx/snippets/starfield-api.conf;      # server{}
+    nginx -t && systemctl reload nginx
+
+片段做三件事：`limit_req`（每 IP 30r/s，burst 120）与 `limit_conn`（每 IP 20 个连接）
+在 Django 之前挡住洪峰，超限回 503；补 `X-Forwarded-For` 与安全响应头；把 `/tools`
+整体 404。
+
+### 3. 容量
+
+`starfield/gunicorn_conf.py` 从机器推导，也能用环境变量钉死：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `STARFIELD_WORKERS` | CPU 数，夹在 2..4 | 进程数；SQLite 写串行，多于 4 收益很小 |
+| `STARFIELD_THREADS` | 4 | 每进程线程数（`gthread`）：登录等 scrypt、上传等 socket |
+| `STARFIELD_PORT` / `STARFIELD_BIND` | `8091` / `127.0.0.1` | 只绑回环，公网由 Nginx 进 |
+| `STARFIELD_LOG_LEVEL` | `info` | 访问日志走 journald |
+
+单元里 `MemoryMax=50%`（按物理内存），因为服务器规格还没定；`max_requests=2000`
+（±200 抖动）让 worker 定期回收，慢泄漏不会无限增长。
+
+### 4. 备份与维护
+
+两个 timer 由安装脚本启用：
+
+- `starfield-backup.timer`（每日，`RandomizedDelaySec=1h`，`Persistent=true`）：
+  `deploy/backup.sh` 用 `sqlite3` 的在线备份 API 拷库（服务不停机、不会拿到半个 WAL），
+  备份文件 `0600`；`files/` 用硬链接快照（上传完成后不再改写，几乎不占空间）；
+  保留 7 份，旧的自动删。
+- `starfield-maintain.timer`（每周）：`manage.py optimize_database`（WAL checkpoint +
+  PRAGMA optimize），不跑 `VACUUM`（它要等量空闲空间并长时间占写锁）。
+
+手工验证：
+
+    systemctl list-timers 'starfield-*'
+    sudo systemctl start starfield-backup.service && ls -l /var/backups/starfield
+
+### 5. 切换与回滚
+
+单元文件端口与旧单元相同（`127.0.0.1:8091`），所以 Nginx 片段不需要为了切换改动。
+`deploy/switch_to_django.sh` 把“备份 → 校验 → 接管 → 切换 → 探活 → 失败自动回滚”一次做完：
+
     sudo STARFIELD_VENV=/opt/starfield/venv bash deploy/switch_to_django.sh
     curl -fsS http://127.0.0.1:8091/api/health
 
 脚本会：新建 `/opt/starfield/releases/<时间戳>` 发布目录并拷入 `manage.py`、
-`requirements.txt`、`starfield/`、`api/`、`templates/`；备份数据库（`sqlite3 .backup`）、
+`requirements.txt`、`starfield/`、`api/`、`templates/`、`deploy/`（timer 从发布目录执行
+`backup.sh`，所以必须一起拷）；备份数据库（`sqlite3 .backup`）、
 `files/`、当前发布链接与两个单元文件；停掉并禁用 `starfield-api`；安装新单元（必要时把
 `/opt/starfield/venv` 改写成 `STARFIELD_VENV`）；先 `verify_legacy_schema` 再
 `migrate --fake-initial`；启动 `starfield-django` 并轮询 `/api/health`。任一步失败都会
@@ -259,6 +360,10 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
 
     sudo systemctl disable --now starfield-django
     sudo systemctl enable --now starfield-api
+
+回滚后 timer 仍在跑：它只读数据库、只写备份目录，旧服务读同一个库，互不冲突。若要连
+维护也交回旧服务，执行 `systemctl disable --now starfield-backup.timer
+starfield-maintain.timer`。
 
 两个单元写同一个数据库目录，**不要同时启动**。`django_migrations` 表对旧服务是
 无影响的额外表；旧服务不会读写它，因此回滚不需要还原数据库。
@@ -283,14 +388,23 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
   查询且私有 root 隐藏 children、限流 upsert 与过期重置、维护命令、校验命令的分级警告。
 - `tests/test_secret_key.py`：SECRET_KEY 的取值顺序（环境变量 → 指定文件 → `var/`
   下生成 0600 文件）、只读目录退回进程内随机值、源码里不再有公开默认常量。
-- `tests/test_deploy_unit.py`：systemd 单元与 `deploy/switch_to_django.sh` 的静态断言
-  （端口、Origin、硬化项、`test -x`、`verify` 早于 `migrate`、备份与回滚分支）。
+- `tests/test_deploy_unit.py`：单元、gunicorn 配置、切换脚本、安装脚本、备份/维护 timer、
+  Redis 实例与两个 Nginx 片段的静态断言（端口 8091、`gthread`、`MemoryMax=50%`、
+  `/tools` 两条 `return 404`、`test -x gunicorn`、`verify` 早于 `migrate`、两个 timer 的
+  `Persistent=true`），外加 `bash -n` 语法检查。
+- `tests/test_gate.py`：Redis 闸门的租约语义（槽位在 worker 间共享、超时轮询、租约过期、
+  Redis 不可用时关闸而不是 500），以及无 Redis 时的进程内退回。
+- `tests/test_startup.py`：`assert_ready()` 对未迁移库/缺后续迁移的库拒绝启动、对已迁移库
+  放行；`configure_site()` 读 `STARFIELD_ORIGIN` / `STARFIELD_INSECURE`。
+- `tests/test_backup_script.py`：`deploy/backup.sh` 用真实旧库跑一遍——副本可打开且数据完整、
+  `0600`、`files/` 快照、按保留份数清理、库不存在时失败而不是写空副本。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
 
 CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
 `django` job 安装 `requirements.txt` 后依次运行 `manage.py check`、migration 漂移
 检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、部署单元与
-切换脚本断言、`starfield/serve.py` 的真实启动探针（含 `Server` 头与尾斜杠 404），
+切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本用例、`starfield/serve.py` 的
+真实启动探针（含 `Server` 头与尾斜杠 404）以及 gunicorn 的生产路径探针，
 最后接管既有库：造一个旧实现的库，先 `verify_legacy_schema` 再 `--fake-initial`，
 断言数据保留、`django_migrations` 正好是 `0001_initial` / `0002_space_indexes` /
 `0003_performance_indexes`、`spaces` 上有 `spaces_parent`、`spaces_owner` 与

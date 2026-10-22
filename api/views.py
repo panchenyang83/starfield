@@ -26,6 +26,8 @@ from .http import (AUTH_BODY, MAX_BODY, SITE, bearer, duplicates, error_response
                    json_response, limit, read_body, require_session, session_body,
                    session_cookie)
 from .security import APIError, hash_password, password, username, verify_password
+
+from starfield import gate
 from .validation import NODE_ID, validate_node
 
 # Verifying against a throwaway hash keeps unknown usernames as slow as known
@@ -39,8 +41,8 @@ AUTH_SLOTS = threading.BoundedSemaphore(2)
 # The legacy service serialised one "heavy" request per process: full renders,
 # uploads, logins and single-node reads waited up to five seconds for the slot
 # and then answered 503 busy.  Without it a burst of 12 MiB saves would parse
-# and allocate concurrently.
-HEAVY_SLOTS = threading.BoundedSemaphore(1)
+# and allocate concurrently.  The slot lives in starfield/gate.py so that
+# gunicorn's workers share it (Redis) instead of each allowing one.
 HEAVY_TIMEOUT = 5
 
 BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
@@ -324,12 +326,12 @@ def drain_request(request):
 
 def api(request, path=""):
     """Single dispatch point so every failure keeps the legacy JSON envelope."""
-    acquired = False
+    slot = None
     try:
         target = route_path(path)
         if heavy(request.method, target):
-            acquired = HEAVY_SLOTS.acquire(timeout=HEAVY_TIMEOUT)
-            if not acquired:
+            slot = gate.HEAVY.acquire(timeout=HEAVY_TIMEOUT)
+            if slot is None:
                 raise APIError(503, "busy", "服务正在处理较大的星系，请稍后重试。", 3)
         if target.startswith(SPACE_PREFIXES):
             return spaces_dispatch(request, target)
@@ -358,8 +360,8 @@ def api(request, path=""):
         print("Starfield internal request error.", file=sys.stderr)
         return json_response(500, {"error": "服务暂时出错，请稍后再试。", "code": "internal"})
     finally:
-        if acquired:
-            HEAVY_SLOTS.release()
+        if slot is not None:
+            gate.HEAVY.release(slot)
 
 
 def fallback(request, path=""):

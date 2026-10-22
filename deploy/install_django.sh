@@ -1,0 +1,138 @@
+#!/bin/sh
+# Install the Django + gunicorn deployment on a Debian/Ubuntu host.
+#
+# The script is idempotent: it creates the service user, the directories, the
+# virtualenv, the systemd units, the timers and (with --with-redis) a private
+# Redis instance, then prints the Nginx include lines.  It never starts the
+# API itself -- deploy/switch_to_django.sh does that, with a backup and an
+# automatic rollback -- and it never edits /etc/nginx/nginx.conf.
+#
+# Usage (as root, from the release directory):
+#   deploy/install_django.sh [--with-redis] [--yes]
+#
+# --with-redis  install redis-server and run a private instance on 6380
+# --yes         do not ask for confirmation
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+PREFIX=${STARFIELD_PREFIX:-/opt/starfield}
+VENV=$PREFIX/venv
+STATE=/var/lib/starfield
+BACKUPS=/var/backups/starfield
+ENV_FILE=/etc/starfield/starfield.env
+
+WITH_REDIS=0
+ASSUME_YES=0
+for arg in "$@"; do
+    case $arg in
+        --with-redis) WITH_REDIS=1 ;;
+        --yes|-y) ASSUME_YES=1 ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        *) echo "unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
+
+if [ "$(id -u)" != 0 ]; then
+    echo "run as root (sudo $0)" >&2
+    exit 1
+fi
+
+if [ "$ROOT" != "$PREFIX/current" ]; then
+    echo "warning: $ROOT is not $PREFIX/current; the units point at $PREFIX/current" >&2
+fi
+
+echo "release:  $ROOT"
+echo "prefix:   $PREFIX"
+echo "state:    $STATE"
+echo "backups:  $BACKUPS"
+echo "env file: $ENV_FILE"
+if [ "$ASSUME_YES" != 1 ]; then
+    printf 'continue? [y/N] '
+    read -r answer
+    case $answer in y|Y|yes|YES) ;; *) echo maybe later >&2; exit 1 ;; esac
+fi
+
+# --- service user and directories -------------------------------------
+if ! getent group starfield >/dev/null 2>&1; then groupadd --system starfield; fi
+if ! id starfield >/dev/null 2>&1; then
+    useradd --system --gid starfield --home-dir "$PREFIX" --shell /usr/sbin/nologin starfield
+fi
+install -d -o starfield -g starfield -m 0750 "$STATE" "$BACKUPS"
+install -d -o root -g starfield -m 0750 /etc/starfield
+install -d -o root -g root -m 0755 "$PREFIX"
+
+# --- virtualenv and dependencies --------------------------------------
+if [ ! -x "$VENV/bin/python" ]; then
+    python3 -m venv "$VENV"
+fi
+"$VENV/bin/python" -m pip install --upgrade pip >/dev/null
+"$VENV/bin/python" -m pip install -r "$ROOT/requirements.txt"
+
+# --- environment file --------------------------------------------------
+REDIS_PASSWORD=
+if [ -f "$ENV_FILE" ]; then
+    chmod 0600 "$ENV_FILE"
+    REDIS_PASSWORD=$(sed -n 's|^#\? *STARFIELD_REDIS_URL=redis://:\([^@]*\)@.*|\1|p' "$ENV_FILE" | head -n 1)
+else
+    umask 077
+    {
+        echo '# Read by deploy/starfield-django.service (EnvironmentFile).'
+        echo '# STARFIELD_TOOLS_TOKEN only matters when the /tools panel is enabled;'
+        echo '# Nginx denies /tools from the internet, so keep it loopback-only.'
+        echo 'STARFIELD_LOG_LEVEL=info'
+    } > "$ENV_FILE"
+fi
+chmod 0600 "$ENV_FILE"
+
+# --- private Redis -----------------------------------------------------
+if [ "$WITH_REDIS" != 1 ] && [ -z "$REDIS_PASSWORD" ]; then
+    echo "redis: not configured (gates stay per process; pass --with-redis to enable)"
+else
+    if ! command -v redis-server >/dev/null 2>&1; then
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq redis-server
+    fi
+    if [ -z "$REDIS_PASSWORD" ]; then
+        REDIS_PASSWORD=$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32)
+    fi
+    # Not under $STATE: that tree is 0750 starfield:starfield and the redis
+    # user could not traverse into it.
+    install -d -o redis -g redis -m 0750 /var/lib/redis /var/lib/redis/starfield
+    sed "s|__STARFIELD_REDIS_PASSWORD__|$REDIS_PASSWORD|" \
+        "$ROOT/deploy/redis-starfield.conf" > /etc/redis/starfield.conf
+    chown root:redis /etc/redis/starfield.conf
+    chmod 0640 /etc/redis/starfield.conf
+    install -m 0644 "$ROOT/deploy/redis-starfield.service" /etc/systemd/system/redis-starfield.service
+    if grep -q '^STARFIELD_REDIS_URL=' "$ENV_FILE"; then
+        sed -i "s|^STARFIELD_REDIS_URL=.*|STARFIELD_REDIS_URL=redis://:$REDIS_PASSWORD@127.0.0.1:6380/0|" "$ENV_FILE"
+    else
+        echo "STARFIELD_REDIS_URL=redis://:$REDIS_PASSWORD@127.0.0.1:6380/0" >> "$ENV_FILE"
+    fi
+    echo "redis: private instance on 127.0.0.1:6380 (password in $ENV_FILE)"
+fi
+
+# --- systemd units and timers -----------------------------------------
+for unit in starfield-django.service starfield-backup.service starfield-backup.timer \
+            starfield-maintain.service starfield-maintain.timer; do
+    install -m 0644 "$ROOT/deploy/$unit" "/etc/systemd/system/$unit"
+done
+systemctl daemon-reload
+systemctl enable --now starfield-backup.timer starfield-maintain.timer >/dev/null
+if [ "$WITH_REDIS" = 1 ]; then systemctl enable --now redis-starfield.service; fi
+
+# --- Nginx snippets ----------------------------------------------------
+install -d -m 0755 /etc/nginx/snippets
+install -m 0644 "$ROOT/deploy/nginx-http.conf" /etc/nginx/snippets/starfield-limits.conf
+install -m 0644 "$ROOT/deploy/nginx-api.conf" /etc/nginx/snippets/starfield-api.conf
+
+cat <<'DONE'
+
+installed.  Remaining manual steps:
+
+1. /etc/nginx/nginx.conf: inside http{} add
+       include /etc/nginx/snippets/starfield-limits.conf;
+   and inside the star.wmmath.xin server{} add
+       include /etc/nginx/snippets/starfield-api.conf;
+2. nginx -t && systemctl reload nginx
+3. deploy/switch_to_django.sh   (backup, stop the old unit, start the new one)
+DONE

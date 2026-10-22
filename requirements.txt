@@ -1,3 +1,9 @@
 # Django backend for Starfield.  The legacy standard-library service in
 # backend/ stays authoritative until the deployment switch (PR 3).
 Django==5.2.7
+
+# Production transport (stage 5): gunicorn replaces the stdlib wsgiref runner,
+# and the request gates move to Redis so every worker shares one slot set.
+# Both are optional at import time: starfield/serve.py still runs without them.
+gunicorn==23.0.0
+redis==5.2.1

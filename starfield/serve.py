@@ -50,26 +50,9 @@ def check_host(host):
         raise SystemExit("the API must bind to a loopback address behind Nginx: " + host)
 
 
-def applied(database):
-    """True when no migration is pending, False when the schema is missing.
-
-    Looking for api.0001_initial alone stopped being an answer once 0002 added
-    the spaces indexes: a database faked into 0001 starts happily and then
-    fails at request time on the missing ON CONFLICT unique index.  The
-    migration plan is the authority, and any database this cannot inspect
-    (no file, no django_migrations) is reported as not ready.
-    """
-    if not pathlib.Path(database).exists():
-        return False
-    from django.db import connections
-    from django.db.migrations.executor import MigrationExecutor
-
-    try:
-        executor = MigrationExecutor(connections["default"])
-        pending = executor.migration_plan(executor.loader.graph.leaf_nodes())
-    except Exception:
-        return False
-    return not pending
+# The check lives in starfield/startup.py because gunicorn's on_starting hook
+# needs the same answer before it forks any worker.
+from starfield.startup import applied  # noqa: E402,F401
 
 
 def main(argv=None):

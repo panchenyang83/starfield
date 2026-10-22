@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Switch /api from backend/ (starfield-api) to the Django service
-# (starfield-django) on the same loopback port.  Run from a checkout that
-# contains manage.py, starfield/, api/ and templates/:
+# (starfield-django, gunicorn) on the same loopback port.  Run from a checkout
+# that contains manage.py, starfield/, api/, templates/ and deploy/:
 #     sudo bash deploy/switch_to_django.sh
 # nginx is not touched: it already proxies /api/ to 127.0.0.1:8091.
 set -Eeuo pipefail
@@ -13,21 +13,25 @@ database=/var/lib/starfield/starfield.sqlite3
 unit_dir=/etc/systemd/system
 
 test -f "$package_dir/manage.py"
-test -f "$package_dir/starfield/serve.py"
+test -f "$package_dir/starfield/wsgi.py"
+test -f "$package_dir/starfield/gunicorn_conf.py"
 test -f "$package_dir/api/migrations/0002_space_indexes.py"
 test -f "$package_dir/deploy/starfield-django.service"
 command -v systemctl >/dev/null
-if [ ! -x "$venv/bin/python" ]; then
-    echo "找不到 venv 解释器：$venv/bin/python"
-    echo "请先执行：python3 -m venv $venv && $venv/bin/pip install -r $package_dir/requirements.txt"
+if [ ! -x "$venv/bin/gunicorn" ]; then
+    echo "找不到 gunicorn：$venv/bin/gunicorn"
+    echo "请先执行：sudo deploy/install_django.sh"
     exit 1
 fi
-if ! "$venv/bin/python" -c 'import django' >/dev/null 2>&1; then
-    echo "venv 里没有 Django：$venv"
+if ! "$venv/bin/python" -c 'import django, gunicorn' >/dev/null 2>&1; then
+    echo "venv 里缺少 Django 或 gunicorn：$venv"
     echo "请执行：$venv/bin/pip install -r $package_dir/requirements.txt"
     exit 1
 fi
-"$venv/bin/python" -c 'import django, sys; print("Django", django.get_version(), "on", sys.version.split()[0])'
+"$venv/bin/python" -c 'import django, gunicorn, sys; print("Django", django.get_version(), "gunicorn", gunicorn.__version__, "on", sys.version.split()[0])'
+if ! systemctl is-active --quiet redis-starfield; then
+    echo "注意：redis-starfield 未运行，并发闸门会退化为每个 worker 进程内独立计数。"
+fi
 
 stamp="$(date +%Y%m%d-%H%M%S)-$$"
 backup_dir="/root/starfield-backups/django-$stamp"
@@ -71,11 +75,13 @@ PY
 fi
 if [ -d /var/lib/starfield/files ]; then tar -czf "$backup_dir/files.tar.gz" -C /var/lib/starfield files; fi
 
-install -d -m 755 "$release_dir/starfield" "$release_dir/api" "$release_dir/templates"
+install -d -m 755 "$release_dir/starfield" "$release_dir/api" "$release_dir/templates" "$release_dir/deploy"
 cp -a "$package_dir/manage.py" "$package_dir/requirements.txt" "$release_dir/"
 cp -a "$package_dir/starfield/." "$release_dir/starfield/"
 cp -a "$package_dir/api/." "$release_dir/api/"
 cp -a "$package_dir/templates/." "$release_dir/templates/"
+# The backup and maintenance timers run scripts from the release directory.
+cp -a "$package_dir/deploy/." "$release_dir/deploy/"
 chmod -R u=rwX,go=rX "$release_dir"
 ln -sfn "$release_dir" /opt/starfield/.current-new
 mv -Tf /opt/starfield/.current-new /opt/starfield/current
@@ -109,5 +115,5 @@ systemctl disable --now starfield-api >/dev/null 2>&1 || true
 trap - ERR
 echo "Django 服务已接管 /api。备份位置：$backup_dir"
 echo "查看日志：journalctl -u starfield-django -n 50 --no-pager"
-echo "运维面板：重启时给 serve.py 加 --tools，并设置 STARFIELD_TOOLS_TOKEN"
+echo "运维面板：nginx 已对公网拒绝 /tools，请用 SSH 隧道访问 127.0.0.1:8091/tools（需 STARFIELD_TOOLS_TOKEN）"
 echo "回退：systemctl disable --now starfield-django && systemctl enable --now starfield-api"

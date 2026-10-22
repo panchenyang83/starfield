@@ -1,0 +1,18 @@
+[Unit]
+Description=Starfield database and upload backup
+
+[Service]
+Type=oneshot
+User=starfield
+Group=starfield
+Environment=STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3
+Environment=STARFIELD_BACKUP_DIR=/var/backups/starfield
+Environment=STARFIELD_PYTHON=/opt/starfield/venv/bin/python
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/backups/starfield /var/lib/starfield
+ReadOnlyPaths=/opt/starfield
+ExecStart=/opt/starfield/current/deploy/backup.sh
