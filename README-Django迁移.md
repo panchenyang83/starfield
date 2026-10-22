@@ -15,6 +15,7 @@
 | 4b | `feature/django-tools` | 传输层对齐（HTTP/1.1、`Content-Length`、拒重复头）、`0002` 索引迁移、SECRET_KEY 托管、一键切换脚本 | 已提交 PR |
 | 4c | `feature/django-db-tuning` | `0003` 性能索引、SQLite PRAGMA 调优、星图列表批量化（N+1 → 2 次查询）、限流 upsert、`optimize_database` 维护命令 | 已提交 PR |
 | 5 | `feature/django-production` | gunicorn 多进程、Redis 共享闸门、Nginx 边缘限流与 `/tools` 拒绝、备份/维护 timer、安装脚本 | 已提交 PR |
+| 5b | `feature/django-cache` | Redis 会话与星图缓存（墓碑 + 代际失效）、限流计数原子化 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -31,6 +32,8 @@ starfield/server.py              wsgiref 服务器与请求处理器（serve.py 
 starfield/wsgi.py                WSGI 入口，gunicorn 加载它
 starfield/gunicorn_conf.py       生产容量参数（workers/threads/超时/日志），按 CPU 自适应
 starfield/gate.py                跨进程闸门：Redis 租约，无 Redis 时退回进程内信号量
+starfield/cache.py               可选 Redis 缓存：会话条目、星图条目、代际计数器
+api/limits.py                    Redis 原子限流（单条 Lua），无 Redis 时退回 SQLite
 starfield/startup.py             启动检查：迁移是否补齐、Origin 与 Secure 取自哪里
 starfield/secret_key.py          SECRET_KEY 的来源（环境变量或 0600 文件）
 api/models.py                    9 张表（表名、列名与旧库一致）
@@ -120,7 +123,8 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
 
 两者都是可选的运行期依赖：`starfield/serve.py` 只用标准库，不装 gunicorn 也能跑；
 `redis` 只在设置了 `STARFIELD_REDIS_URL` 时才被导入，没装或连不上时闸门自动退回
-进程内信号量。`requirements.txt` 里装它们是为了生产单元能直接启动、CI 能验证这条路径。
+进程内信号量，缓存整体关闭、限流退回 SQLite（见下一节）。`requirements.txt` 里装它们
+是为了生产单元能直接启动、CI 能验证这条路径。
 
 ## 接口（阶段 3 已全部由 Django 实现）
 
@@ -186,6 +190,50 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
 `spaces_parent`、`(owner_id, legacy_key)` 唯一约束）缺失会让命令失败（阻断
 `--fake-initial`）；其余性能索引缺失只作为警告列出，因为 `0002` / `0003` 会在接管时
 把它们建回来。
+
+## 缓存与限流（阶段 5b）
+
+多 worker 之后有两件事必须换掉进程内的实现：会话/星图的重复读取，以及限流计数。
+两者都挂同一个 `STARFIELD_REDIS_URL`（安装脚本写入 `/etc/starfield/starfield.env`，
+指向本机的独立实例 `redis-starfield`）。
+
+### 缓存（`starfield/cache.py`）
+
+键都在 `starfield:cache:` 前缀下，值一律是 JSON：
+
+| 键 | 内容 | TTL | 失效方式 |
+| --- | --- | --- | --- |
+| `sess:<token_hash>` | `id` / `username` / `password_hash` / `expires` | 15s | 删除会话前先写墓碑 `dead:<token_hash>`（60s） |
+| `node:<user_id>` | `generation` + 整棵星图 JSON | 30s | 写入方提交后 `INCR` 代际计数器 |
+| `dead:<token_hash>` | `1` | 60s | 过期即失效 |
+
+- **会话**：命中后返回一个只读的 `User` 实例（调用方只读 id/username/password_hash）。
+  去重读取 `dead:` 两次——命中时一次、写入前一次——所以“读到旧行的读者”不会在登出
+  之后又把会话写回缓存；墓碑 TTL 大于条目 TTL，遮罩一定活得比被遮罩的条目久。
+  登出、改密（作废全部会话）、登录时裁剪旧会话，都会先打墓碑再删行。
+- **星图**：条目里带代际；读取顺序是**先读代际、再读行**，写入时沿用读到的代际，
+  于是写入方提交后 `INCR` 会让竞态写下的条目变成未命中，而不是把旧数据当成新数据。
+  `PUT /api/me/node` 与空间删除（根删除清空节点、非根删除重写 children）提交后都会 bump。
+- 缓存故障一律当作未命中并退回数据库：这里所有 Redis 调用都吞异常，最多打一次
+  启动告警，不会把请求变成 500。没配 `STARFIELD_REDIS_URL` 时整层是空操作。
+- 代价：一个用户最多 10 条会话条目（各 15s）与 1 条星图条目（30s）。星图条目只存
+  自己那一份，**公开列表不走缓存**（它已经批量化成 2 次查询），所以总占用与在线人数
+  同阶，远小于 Redis 的 `maxmemory 64mb`。
+
+### 限流（`api/limits.py`）
+
+SQLite 版限流靠写锁串行化，多 worker 时每个进程各算一份配额，等于把上限乘上 worker 数。
+现在 `apply_rate_limit()` 先走 Redis：一条 Lua 脚本在服务端完成“全部桶先查上限、再逐个
+`INCR`、首次创建时 `EXPIRE`”，检查与自增之间没有窗口，也没有跨进程竞争：
+
+- 键是 `starfield:rl:<sha256(identity)>`，与 SQLite 的 `rate_limits.bucket` 同算法，
+  日志里依旧看不到 IP 或用户名。
+- 被拒时在任何自增之前返回，`Retry-After` 取该桶剩余 TTL，文案与状态码不变
+  （`429 {"code":"ratelimit"}`）。
+- Redis 不可用或脚本报错时 `enforce()` 返回 `False`，**完整退回**原来的 SQLite 实现：
+  降级是“少一层共享”，不是“没有限流”。
+- 所以 `rate_limits` 表在启用 Redis 后不再增长；如需保留旧口径，删掉
+  `STARFIELD_REDIS_URL` 重启即可，两边键互不影响。
 
 ## 已知差异（与旧 `backend/` 相比）
 
@@ -396,14 +444,16 @@ starfield-maintain.timer`。
   Redis 不可用时关闸而不是 500），以及无 Redis 时的进程内退回。
 - `tests/test_startup.py`：`assert_ready()` 对未迁移库/缺后续迁移的库拒绝启动、对已迁移库
   放行；`configure_site()` 读 `STARFIELD_ORIGIN` / `STARFIELD_INSECURE`。
+- `tests/test_cache_limits.py`：用进程内 Redis 替身跑会话/星图缓存的命中、墓碑遮罩、
+  代际失效、故障退回，以及限流的允许/拒绝/窗口重置、Redis 不可用时退回 SQLite。
 - `tests/test_backup_script.py`：`deploy/backup.sh` 用真实旧库跑一遍——副本可打开且数据完整、
   `0600`、`files/` 快照、按保留份数清理、库不存在时失败而不是写空副本。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
 
 CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
 `django` job 安装 `requirements.txt` 后依次运行 `manage.py check`、migration 漂移
-检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、部署单元与
-切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本用例、`starfield/serve.py` 的
+检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、缓存与限流用例、
+部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本用例、`starfield/serve.py` 的
 真实启动探针（含 `Server` 头与尾斜杠 404）以及 gunicorn 的生产路径探针，
 最后接管既有库：造一个旧实现的库，先 `verify_legacy_schema` 再 `--fake-initial`，
 断言数据保留、`django_migrations` 正好是 `0001_initial` / `0002_space_indexes` /

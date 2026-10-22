@@ -13,6 +13,9 @@ import uuid
 from django.db import IntegrityError, transaction
 from django.db.models import Case, F, Value, When
 
+from starfield import cache
+
+from . import limits
 from .models import DeletedNode, Node, RateLimit, Session, Space, User
 from .security import APIError, SESSION_SECONDS, new_token
 from .validation import canonical_node, summary
@@ -27,10 +30,28 @@ def session_user(token):
 
     if not token:
         return None
-    row = (Session.objects.filter(token_hash=token_hash(token),
-                                  expires_at__gt=int(time.time()))
+    digest = token_hash(token)
+    now = int(time.time())
+    # A tombstone outlives the entry it masks, so a logout wins over a reader
+    # that cached the row a moment before the delete committed.
+    if cache.is_dead(digest):
+        return None
+    entry = cache.load("sess:" + digest)
+    if entry and entry.get("expires", 0) > now:
+        # Detached instance: callers only read these three attributes.
+        return User(id=entry["id"], username=entry["username"],
+                    password_hash=entry["password_hash"])
+    row = (Session.objects.filter(token_hash=digest, expires_at__gt=now)
            .select_related("user").first())
-    return row.user if row else None
+    if row is None:
+        return None
+    user = row.user
+    if not cache.is_dead(digest):
+        cache.store("sess:" + digest, {"id": user.id, "username": user.username,
+                                       "password_hash": user.password_hash,
+                                       "expires": row.expires_at},
+                    ttl=cache.SESSION_TTL)
+    return user
 
 
 def current_user(token):
@@ -40,12 +61,37 @@ def current_user(token):
     return {"id": user.id, "username": user.username, "password_hash": user.password_hash}
 
 
+def node_data(user_id):
+    """The stored star graph, cached against the owner's generation counter.
+
+    The generation is read *before* the row so an entry can only claim a
+    generation that predates the data it stores: a writer that bumps after
+    committing therefore turns a racing entry into a miss, never a stale hit.
+    """
+    key = "node:" + str(user_id)
+    generation = cache.generation(key)
+    entry = cache.load(key)
+    if entry and entry.get("generation") == generation:
+        return entry.get("data")
+    row = Node.objects.filter(user_id=user_id).values_list("data", flat=True).first()
+    data = json.loads(row) if row else None
+    if cache.enabled():
+        cache.store(key, {"generation": generation, "data": data}, ttl=cache.TTL)
+    return data
+
+
 def session_state(token):
     user = current_user(token)
     if user is None:
         return None, None
-    row = Node.objects.filter(user_id=user["id"]).values_list("data", flat=True).first()
-    return {"id": user["id"], "username": user["username"]}, json.loads(row) if row else None
+    return {"id": user["id"], "username": user["username"]}, node_data(user["id"])
+
+
+def _retire(digests):
+    # Tombstone before the row goes away: a concurrent reader must not cache
+    # what it is about to lose.
+    for digest in digests:
+        cache.mark_dead(digest)
 
 
 def put_session(user_id, token):
@@ -57,7 +103,10 @@ def put_session(user_id, token):
     keep = list(Session.objects.filter(user_id=user_id)
                 .order_by("-created_at", "-token_hash")
                 .values_list("token_hash", flat=True)[:9])
-    Session.objects.filter(user_id=user_id).exclude(token_hash__in=keep).delete()
+    doomed = Session.objects.filter(user_id=user_id).exclude(token_hash__in=keep)
+    if cache.enabled():
+        _retire(list(doomed.values_list("token_hash", flat=True)))
+    doomed.delete()
     Session.objects.create(token_hash=token_hash(token), user_id=user_id,
                            created_at=now, expires_at=now + SESSION_SECONDS)
 
@@ -87,7 +136,10 @@ def login(user, verified_hash):
 def logout(token):
     from .security import token_hash
 
-    Session.objects.filter(token_hash=token_hash(token)).delete()
+    digest = token_hash(token)
+    if cache.enabled():
+        _retire([digest])
+    Session.objects.filter(token_hash=digest).delete()
 
 
 def change_password(token, old_hash, new_hash):
@@ -99,7 +151,10 @@ def change_password(token, old_hash, new_hash):
         changed = User.objects.filter(id=user.id, password_hash=old_hash).update(password_hash=new_hash)
         if changed != 1:
             raise APIError(409, "conflict", "密码已经发生变化，请重新登录。")
-        Session.objects.filter(user_id=user.id).delete()
+        sessions = Session.objects.filter(user_id=user.id)
+        if cache.enabled():
+            _retire(list(sessions.values_list("token_hash", flat=True)))
+        sessions.delete()
         put_session(user.id, new)
     return new
 
@@ -121,7 +176,10 @@ def save_node(token, node, revision):
                       "data": json.dumps(output, ensure_ascii=False),
                       "summary_data": json.dumps(summary(output), ensure_ascii=False),
                       "updated_at": int(time.time())})
-        return output
+    # Bump after the commit: a reader that saw the old row must not be able to
+    # publish it under the new generation.
+    cache.bump("node:" + str(user.id))
+    return output
 
 
 def list_nodes():
@@ -145,6 +203,12 @@ _requests = itertools.count(1)
 
 def apply_rate_limit(policies):
     """Count attempts atomically; survive restarts and store only hashed identities."""
+    if limits.enforce(policies):
+        return
+    _apply_sqlite_rate_limit(policies)
+
+
+def _apply_sqlite_rate_limit(policies):
     now = int(time.time())
     buckets = [(hashlib.sha256(identity.encode("utf-8")).hexdigest(), limit, seconds)
                for identity, limit, seconds in policies]

@@ -12,6 +12,7 @@ import time
 
 from django.db import transaction
 from django.db.models import F
+from starfield import cache
 
 from . import spaces as spaces_service
 from .models import DeletedNode, Node, Space, SpaceFile, SpaceUpload, FileGC
@@ -120,5 +121,8 @@ class NodeDeletion:
                         revision=F("revision") + 1, updated_at=int(time.time()))
             if target["parent_id"]:
                 Space.objects.filter(id=target["parent_id"]).update(revision=F("revision") + 1)
+        # After the commit: a reader that loaded the graph must observe a miss.
+        if entry:
+            cache.bump("node:" + str(owner))
         self.files.cleanup_deleted()
         return {"ok": True, "root": root, "parentId": target["parent_id"], "node": node}
