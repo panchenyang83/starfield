@@ -17,7 +17,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "starfield.settings")
 
-import django  # noqa: E402
+try:
+    import django  # noqa: E402
+except ImportError:  # pragma: no cover - the legacy CI job runs without Django
+    raise unittest.SkipTest("Django is not installed; the Django CI job runs this file")
 
 django.setup()
 
