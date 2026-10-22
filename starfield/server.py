@@ -26,14 +26,26 @@ REFUSE_DRAIN_LIMIT = 65536
 
 
 class StarfieldServerHandler(ServerHandler):
-    """Send the legacy Server header.
+    """Match the legacy status line and closing behaviour.
 
-    wsgiref hard-codes the header in ServerHandler.server_software, which is a
-    module constant, so overriding WSGIRequestHandler.server_version alone has
-    no effect on the wire.
+    wsgiref defaults to HTTP/1.0 and answers without Server detail; the legacy
+    handler used BaseHTTPRequestHandler with protocol_version "HTTP/1.1",
+    server_version "StarfieldAPI" and "Connection: close" on every response.
+    server_software is a module constant in wsgiref, so overriding
+    WSGIRequestHandler.server_version alone has no effect on the wire.
     """
 
     server_software = "StarfieldAPI"
+    http_version = "1.1"
+
+    def cleanup_headers(self):
+        super().cleanup_headers()
+        # One response per connection, exactly like the legacy service; without
+        # this an HTTP/1.1 client would reuse a socket the server is closing.
+        if "Connection" not in self.headers:
+            self.headers["Connection"] = "close"
+        if self.request_handler is not None:
+            self.request_handler.close_connection = True
 
 
 class CountingInput:
@@ -77,11 +89,22 @@ class StarfieldHandler(WSGIRequestHandler):
     timeout = REQUEST_TIMEOUT
     server_version = "StarfieldAPI"
     sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    # The legacy service used self.headers.get_all() and rejected a repeated
+    # value (403 origin, 415 content type, 400 length) so a smuggled second
+    # Origin/Content-Length cannot reach the application.  WSGI collapses
+    # repeated headers into one environ value, so the count is recorded here.
+    DUPLICATE_HEADERS = ("Origin", "Content-Type", "Content-Length", "Transfer-Encoding")
 
     def get_environ(self):
         environ = super().get_environ()
         self.body = CountingInput(self.rfile)
         environ["wsgi.input"] = self.body
+        duplicates = [name for name in self.DUPLICATE_HEADERS
+                      if len(self.headers.get_all(name) or ()) > 1]
+        if duplicates:
+            environ["STARFIELD_DUPLICATE_HEADERS"] = tuple(duplicates)
         return environ
 
     def drain_body(self):

@@ -88,5 +88,127 @@ class SchemaParityGuard(unittest.TestCase):
         self.assertEqual(tables, set(TABLES))
 
 
+def spaces_indexes(path):
+    """Return {(unique, columns)} for every index on the spaces table."""
+    db = sqlite3.connect(str(path))
+    try:
+        found = set()
+        for _seq, name, unique, _origin, partial in db.execute('PRAGMA index_list("spaces")'):
+            if partial:
+                continue
+            columns = tuple(row[2] for row in db.execute('PRAGMA index_info("%s")' % name))
+            found.add((bool(unique), columns))
+        return found
+    finally:
+        db.close()
+
+
+def named_indexes(path, table):
+    """Return {name: (unique, columns)} for the indexes that carry a name."""
+    db = sqlite3.connect(str(path))
+    try:
+        found = {}
+        for _seq, name, unique, _origin, partial in db.execute('PRAGMA index_list("%s")' % table):
+            if name.startswith("sqlite_autoindex"):
+                continue
+            columns = tuple(row[2] for row in db.execute('PRAGMA index_info("%s")' % name))
+            found[name] = (bool(unique), columns)
+        return found
+    finally:
+        db.close()
+
+
+def strip_spaces_indexes(path):
+    """Rebuild spaces without UNIQUE(owner_id, legacy_key) or spaces_parent.
+
+    This is the shape --fake-initial cannot repair on its own: it only checks
+    that the tables exist, so 0001's AddIndex and AddConstraint never reach
+    SQLite and ON CONFLICT(owner_id, legacy_key) fails at request time.
+    """
+    db = sqlite3.connect(str(path))
+    try:
+        db.executescript("""
+            CREATE TABLE spaces_new (
+                id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id),
+                parent_id TEXT REFERENCES spaces(id), kind TEXT NOT NULL,
+                title TEXT NOT NULL, visibility TEXT NOT NULL, revision INTEGER NOT NULL,
+                payload TEXT NOT NULL DEFAULT '{}', legacy_key TEXT,
+                created_at INTEGER NOT NULL);
+            INSERT INTO spaces_new SELECT id, owner_id, parent_id, kind, title,
+                visibility, revision, payload, legacy_key, created_at FROM spaces;
+            DROP TABLE spaces;
+            ALTER TABLE spaces_new RENAME TO spaces;
+        """)
+        db.commit()
+    finally:
+        db.close()
+
+
+class AdoptionTests(unittest.TestCase):
+    """migrate --fake-initial over a legacy database, in a scratch file."""
+
+    def setUp(self):
+        from tests.legacy_database import create
+
+        self.directory = tempfile.TemporaryDirectory(dir=_workdir, prefix="adopt-")
+        self.addCleanup(self.directory.cleanup)
+        self.path = pathlib.Path(self.directory.name) / "legacy.sqlite3"
+        create(self.path)
+        # The ORM connection is process-wide; point it back at the module
+        # database after every test.
+        from starfield.testing import configure_database
+
+        self.addCleanup(configure_database, os.environ["STARFIELD_DATABASE"])
+
+    def point_at(self, path):
+        from django.conf import settings
+        from django.db import connections
+
+        settings.DATABASES["default"]["NAME"] = str(path)
+        connections.close_all()
+
+    def adopt(self):
+        self.point_at(self.path)
+        call_command("migrate", fake_initial=True, verbosity=0, interactive=False)
+
+    def test_fake_initial_keeps_the_legacy_indexes_without_duplicating_them(self):
+        self.adopt()
+        self.assertEqual(named_indexes(self.path, "spaces"),
+                         {"spaces_parent": (False, ("parent_id",))})
+        found = spaces_indexes(self.path)
+        self.assertIn((True, ("owner_id", "legacy_key")), found)
+        self.assertIn((False, ("parent_id",)), found)
+        # The schema the legacy service relied on still passes verification.
+        call_command("verify_legacy_schema", verbosity=0)
+
+    def test_pending_indexes_are_created_for_a_schema_that_lacks_them(self):
+        strip_spaces_indexes(self.path)
+        self.assertNotIn((False, ("parent_id",)), spaces_indexes(self.path))
+        self.adopt()
+        found = spaces_indexes(self.path)
+        self.assertIn((True, ("owner_id", "legacy_key")), found)
+        self.assertIn((False, ("parent_id",)), found)
+        # The UNIQUE index is what makes ON CONFLICT(owner_id, legacy_key) legal.
+        insert = ("INSERT INTO spaces (id, owner_id, parent_id, kind, title, visibility,"
+                  " revision, payload, legacy_key, created_at) VALUES (?, 'u-1', NULL,"
+                  " 'galaxy', 'x', 'public', 1, '{}', 'root', 1700000003)")
+        db = sqlite3.connect(str(self.path))
+        try:
+            db.execute(insert, ("s-" + "b" * 32,))
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(insert, ("s-" + "c" * 32,))
+        finally:
+            db.close()
+        call_command("verify_legacy_schema", verbosity=0)
+
+    def test_applied_reports_pending_migrations(self):
+        from starfield.serve import applied
+
+        self.point_at(self.path)
+        self.assertFalse(applied(self.path))
+        self.adopt()
+        self.assertTrue(applied(self.path))
+
+
 if __name__ == "__main__":
     unittest.main()

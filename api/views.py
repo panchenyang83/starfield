@@ -22,8 +22,9 @@ from . import deletion as deletion_service
 from . import files as file_service
 from . import service
 from . import spaces as spaces_service
-from .http import (AUTH_BODY, MAX_BODY, SITE, bearer, error_response, json_response,
-                   limit, read_body, require_session, session_body, session_cookie)
+from .http import (AUTH_BODY, MAX_BODY, SITE, bearer, duplicates, error_response,
+                   json_response, limit, read_body, require_session, session_body,
+                   session_cookie)
 from .security import APIError, hash_password, password, username, verify_password
 from .validation import NODE_ID, validate_node
 
@@ -190,17 +191,19 @@ def file_download(target, record):
 
 def chunk_request(request):
     """Validate a raw upload slice before any byte is appended to the file."""
-    if request.META.get("HTTP_ORIGIN") != SITE.origin:
+    repeated = duplicates(request)
+    if "Origin" in repeated or request.META.get("HTTP_ORIGIN") != SITE.origin:
         raise APIError(403, "origin", "请求来源无效。")
     token, user = require_session(request)
     if request.META.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
         raise APIError(403, "origin", "请求来源无效。")
-    if request.META.get("CONTENT_TYPE") != "application/octet-stream":
+    if "Content-Type" in repeated or request.META.get("CONTENT_TYPE") != "application/octet-stream":
         raise APIError(415, "space", "分片格式无效。")
     length = request.META.get("CONTENT_LENGTH") or ""
     offset = request.META.get("HTTP_X_UPLOAD_OFFSET") or ""
-    if (not UPLOAD_LENGTH.fullmatch(length) or not UPLOAD_OFFSET.fullmatch(offset)
-            or request.META.get("HTTP_TRANSFER_ENCODING")):
+    if ("Content-Length" in repeated or not UPLOAD_LENGTH.fullmatch(length)
+            or not UPLOAD_OFFSET.fullmatch(offset)
+            or "Transfer-Encoding" in repeated or request.META.get("HTTP_TRANSFER_ENCODING")):
         raise APIError(400, "space", "上传长度无效。")
     return token, user, int(offset), int(length)
 

@@ -10,13 +10,16 @@ api.models with db_table names identical to the existing database so that
 import os
 import pathlib
 
+from starfield.secret_key import load as load_secret_key
+
 BASE_DIR = pathlib.Path(__file__).resolve().parents[1]
 
-# Never protects a secret: the API does not use Django's signing framework
-# (sessions and CSRF are implemented by api.http and api.views).  The value
-# only satisfies Django's system checks; set STARFIELD_DJANGO_SECRET anyway so
-# a later feature cannot start relying on the public default.
-SECRET_KEY = os.environ.get("STARFIELD_DJANGO_SECRET", "starfield-does-not-use-django-signing")
+# The API signs nothing with Django (sessions and CSRF live in api.http and
+# api.views), but a hard-coded default would become a real vulnerability the
+# day a later feature starts using django.core.signing.  The loader reads
+# STARFIELD_DJANGO_SECRET, otherwise a generated 0600 file under var/, and
+# never returns a publicly known value.
+SECRET_KEY = load_secret_key(BASE_DIR)
 
 DEBUG = False
 

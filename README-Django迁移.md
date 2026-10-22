@@ -12,6 +12,7 @@
 | 2 | `feature/django-accounts` | 账号、会话、星图接口迁到 ORM，旧新双跑同一套用例 | 已提交 PR |
 | 3 | `feature/django-spaces-files` | 空间、上传、文件、删除、静态预览迁移；systemd 切换 | 已提交 PR |
 | 4 | `feature/django-tools` | 并发闸门、读超时、慢请求防护；`/tools` 运维面板；旧库结构校验 | 已提交 PR |
+| 4b | `feature/django-tools` | 传输层对齐（HTTP/1.1、`Content-Length`、拒重复头）、`0002` 索引迁移、SECRET_KEY 托管、一键切换脚本 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -24,6 +25,8 @@ requirements.txt                 依赖（目前只有 Django 5.2 LTS）
 starfield/settings.py            无 auth/session/admin/staticfiles 的精简配置
 starfield/serve.py               生产入口：wsgiref 多线程承载 Django WSGI
 starfield/testing.py             契约测试用的真 HTTP 服务器工厂
+starfield/server.py              生产用的 wsgiref 服务器与请求处理器
+starfield/secret_key.py          SECRET_KEY 的来源（环境变量或 0600 文件）
 api/models.py                    9 张表（表名、列名与旧库一致）
 api/http.py                      请求信封校验与 JSON 响应
 api/security.py                  scrypt、会话令牌、CSRF 派生（与旧库通用）
@@ -32,12 +35,14 @@ api/spaces.py                    空间树与可见性
 api/files.py                     分片上传、磁盘配额、文件读取
 api/deletion.py                  删除预览与级联删除
 api/views.py                     路由与响应，含静态预览、并发闸门与超时
+api/migrations/0002_space_indexes.py  --fake-initial 跳过的索引，改用幂等迁移补齐
 api/tools.py                     只读运维面板（HTMX + Alpine）
 api/tool_urls.py                 面板路由
 api/tool_assets/                 仓库自带的 htmx.min.js / alpine.min.js
 api/management/commands/verify_legacy_schema.py  接管前的旧库结构校验
 templates/tools/                 面板模板（服务端渲染，无前端构建）
 deploy/starfield-django.service  新的 systemd 单元（端口与旧单元相同）
+deploy/switch_to_django.sh       从旧单元切到新单元（带备份与自动回滚）
 backend/                         旧实现，阶段 3 之后仍可用于回滚
 ```
 
@@ -71,6 +76,27 @@ backend/                         旧实现，阶段 3 之后仍可用于回滚
 `spaces_parent`）与 `(owner_id, legacy_key)` 唯一索引，任何差异都会逐条列出。
 `--fake-initial` 随后只在同名表存在时跳过建表，**不动任何已有数据**；只新增
 Django 自己的 `django_migrations` 记录表。切换前请先备份 `/var/lib/starfield`。
+
+`0001_initial` 里还声明了 `spaces_parent` 与 `(owner_id, legacy_key)` 唯一索引，
+但 `--fake-initial` 会把整个 0001 记为已应用、**不执行其中任何建索引操作**。所以
+`0002_space_indexes` 用 `SeparateDatabaseAndState` 在数据库层幂等地补建这两个索引：
+旧库已有等价索引（旧 DDL 的 `UNIQUE(owner_id,legacy_key)` 落成 sqlite_autoindex）就跳过，
+缺了就建。少了这个唯一索引，所有 `ON CONFLICT(owner_id, legacy_key)` 写入会直接失败，
+这也是接管后要跑 `migrate` 而不只是 `--fake-initial` 的原因。
+
+## SECRET_KEY
+
+Django 要求 `SECRET_KEY`，但本服务的会话与 CSRF 都在 `api/http.py`、`api/views.py`
+里实现，Django 的签名框架没有被用到。为了不让“现在用不到”变成“以后被误用”，仓库里
+**没有公开的默认值**，`starfield/secret_key.py` 按顺序取：
+
+1. 环境变量 `STARFIELD_DJANGO_SECRET`（systemd 用 `Environment=` 注入）；
+2. 环境变量 `STARFIELD_SECRET_FILE` 指向的文件；
+3. `var/django-secret.key`：不存在就生成 `secrets.token_urlsafe(48)`，以 `0600` 写入。
+
+文件系统只读时（CI、只读检出）退回进程内随机值，不写盘也不报错。`var/` 已在
+`.gitignore` 里。轮换密钥只需删文件重启——会话存在数据库里，不依赖这个值，
+不会把所有人踢下线。
 
 ## 依赖约定
 
@@ -107,19 +133,23 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
 
 ## 已知差异（与旧 `backend/` 相比）
 
-业务契约逐条对齐（状态码、中文文案、Cookie 属性、CSRF、分片协议、删除语义），
-剩余差异都在传输层，前端与契约测试不受影响：
+业务契约逐条对齐（状态码、中文文案、Cookie 属性、CSRF、分片协议、删除语义、静态预览
+头部与长度、尾斜杠 404、删除墓碑 revision 不回退），传输层也已对齐：`HTTP/1.1` 状态行、
+`Server: StarfieldAPI`、每个响应都带 `Connection: close` 与 `Content-Length`，
+重复的 `Origin` / `Content-Type` / `Content-Length` 与旧实现一样分别拒成
+403 / 415 / 400（`starfield/server.py` 在 `get_environ()` 里记下重复项，
+`api/http.py` 与 `api/views.py` 据此判定，不再依赖 environ 的单值）。
 
-- 响应是 `HTTP/1.0`（wsgiref），旧实现是 `HTTP/1.1` + `Connection: close`。
-- JSON 响应没有 `Content-Length`，由关闭连接结束（静态文件与下载仍有长度）。
-- `Server` 头为 `StarfieldAPI`：wsgiref 的该头来自
-  `ServerHandler.server_software`，`starfield/server.py` 换了子类，不再显示
-  `WSGIServer/0.2 CPython/...`。
-- 重复的 `Origin` / `Content-Type` / `Content-Length`：旧实现用 `get_all()` 判定
-  多值并回 400/403/415，Django 只看到 environ 里的单值，会静默接受（Nginx 也会先合并）。
-- 静态预览不再带 `Content-Disposition`（旧实现本来也不发）。
-- `deploy/install.sh` 仍安装旧单元 `starfield-api.service`、仍用 8091 端口；
-  切换到 `starfield-django.service` 必须按“部署切换”人工执行，两个单元不能同时启动。
+剩余差异不影响前端，也不在契约用例的断言范围内：
+
+- `Server` 头比旧实现少一个尾随空格：旧实现发的是
+  `server_version + " " + sys_version`，而 `sys_version` 为空。
+- 同一秒内多次登录时的设备淘汰顺序：旧实现按 `created_at DESC, rowid DESC` 保留最新
+  9 条会话，Django 用 `-created_at, -token_hash`。只有在同一秒内登录超过 9 次时，
+  被踢掉的设备可能不同，HTTP 层观察不到。
+- `deploy/install.sh` 仍只部署旧 `backend/` 与 `starfield-api.service`；它现在会检测
+  `starfield-django` 是否在跑并拒绝抢 8091 端口。切换到 Django 用
+  `deploy/switch_to_django.sh`，两个单元不能同时启动。
 
 ## 并发与超时
 
@@ -162,31 +192,27 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
 
 ## 部署切换
 
-单元文件端口与旧单元相同（`127.0.0.1:8091`），所以 Nginx 片段不需要改动。
+单元文件端口与旧单元相同（`127.0.0.1:8091`），所以 Nginx 片段不需要改动。推荐用脚本，
+它把“备份 → 校验 → 接管 → 切换 → 探活 → 失败自动回滚”一次做完：
 
-    # 1. 备份数据库与文件（切换前务必执行）
-    sudo systemctl stop starfield-api
-    sudo tar -czf /root/starfield-backup-$(date +%F).tar.gz -C /var/lib starfield
-    # 2. 准备解释器；旧服务不装依赖，所以单独一个 venv
+    # 1. 准备解释器；旧服务不装依赖，所以单独一个 venv
     sudo python3 -m venv /opt/starfield/venv
-    sudo /opt/starfield/venv/bin/pip install -r /opt/starfield/current/requirements.txt
-    # 3. 先校验旧库结构，再接管（幂等；全新库会正常建表）
-    sudo -u starfield STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3 \
-      /opt/starfield/venv/bin/python /opt/starfield/current/manage.py verify_legacy_schema
-    sudo -u starfield STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3 \
-      /opt/starfield/venv/bin/python /opt/starfield/current/manage.py migrate --fake-initial
-    # 4. 安装新单元并切换
-    sudo install -m 644 /opt/starfield/current/deploy/starfield-django.service \
-      /etc/systemd/system/starfield-django.service
-    sudo systemctl daemon-reload
-    sudo systemctl disable --now starfield-api
-    sudo systemctl enable --now starfield-django
-    # 5. 验证
+    sudo /opt/starfield/venv/bin/pip install -r requirements.txt
+    # 2. 在仓库检出里切换（venv 不在默认位置时用 STARFIELD_VENV 指定）
+    sudo STARFIELD_VENV=/opt/starfield/venv bash deploy/switch_to_django.sh
     curl -fsS http://127.0.0.1:8091/api/health
 
-注意：`/opt/starfield/current` 是由旧 `deploy/install.sh` 创建的、只包含 `backend/`
-的发布目录。切换前需要把仓库里的 `manage.py`、`requirements.txt`、`starfield/`、
-`api/` 一起放进发布目录（`install.sh` 不会复制它们，因为它只部署旧服务）。
+脚本会：新建 `/opt/starfield/releases/<时间戳>` 发布目录并拷入 `manage.py`、
+`requirements.txt`、`starfield/`、`api/`、`templates/`；备份数据库（`sqlite3 .backup`）、
+`files/`、当前发布链接与两个单元文件；停掉并禁用 `starfield-api`；安装新单元（必要时把
+`/opt/starfield/venv` 改写成 `STARFIELD_VENV`）；先 `verify_legacy_schema` 再
+`migrate --fake-initial`；启动 `starfield-django` 并轮询 `/api/health`。任一步失败都会
+删掉新单元、恢复发布链接并重新启用旧单元；数据库不回退，因为迁移只新增
+`django_migrations` 表与索引，旧服务会忽略它们。
+
+手工执行时等价的顺序见上一节的 `verify_legacy_schema` + `migrate --fake-initial`，
+再加装单元；注意旧 `deploy/install.sh` 生成的 `/opt/starfield/current` 只含 `backend/`，
+发布目录里必须同时有 `manage.py`、`starfield/`、`api/`、`templates/`。
 
 ## 回滚
 
@@ -200,7 +226,9 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
 
 三套测试同源：同一份契约用例分别驱动旧实现与 Django 实现。
 
-- `tests/test_django_scaffold.py`：健康探针、migration 与旧库表结构逐列一致。
+- `tests/test_django_scaffold.py`：健康探针、migration 与旧库表结构逐列一致；
+  `AdoptionTests` 覆盖 `--fake-initial` 接管含数据的旧库、`0002` 补建被删掉的索引、
+  `starfield.serve.applied()` 对未迁移库返回 `False`。
 - `tests/test_accounts_django.py`：**影子套件**，继承 `tests/test_accounts.py`、
   `tests/test_space_http.py`、`tests/test_deletion_http.py` 的全部契约用例，只把
   服务器工厂换成 `starfield/testing.py`（wsgiref 承载 Django WSGI，真 HTTP）。
@@ -209,9 +237,16 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
   契约套件本身也覆盖了静态预览的头部/长度、尾斜杠 404 与删除墓碑的 revision 不回退。
 - `tests/test_tools.py`：面板默认 404、模板渲染、打码、搜索过滤、静态脚本白名单。
 - `tests/test_verify_schema.py`：校验命令接受健康旧库，并对丢索引、丢列的库报错。
+- `tests/test_secret_key.py`：SECRET_KEY 的取值顺序（环境变量 → 指定文件 → `var/`
+  下生成 0600 文件）、只读目录退回进程内随机值、源码里不再有公开默认常量。
+- `tests/test_deploy_unit.py`：systemd 单元与 `deploy/switch_to_django.sh` 的静态断言
+  （端口、Origin、硬化项、`test -x`、`verify` 早于 `migrate`、备份与回滚分支）。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
 
-CI 的 `checks` job 不安装 Django，运行旧实现套件；`django` job 安装
-`requirements.txt` 后运行 `manage.py check`、migration 漂移检查、影子套件、
-面板与降级路径用例、结构校验用例、接管既有库的断言（先 `verify_legacy_schema`
-再 `--fake-initial`），以及 `starfield/serve.py` 的真实启动探针。
+CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
+`django` job 安装 `requirements.txt` 后依次运行 `manage.py check`、migration 漂移
+检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、部署单元与
+切换脚本断言、`starfield/serve.py` 的真实启动探针（含 `Server` 头与尾斜杠 404），
+最后接管既有库：造一个旧实现的库，先 `verify_legacy_schema` 再 `--fake-initial`，
+断言数据保留、`django_migrations` 正好是 `0001_initial` 与 `0002_space_indexes`、
+以及 `spaces` 上有 `spaces_parent` 与 `(owner_id, legacy_key)` 唯一索引。

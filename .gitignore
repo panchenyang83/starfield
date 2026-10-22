@@ -16,6 +16,8 @@ __pycache__/
 .vscode/
 .idea/
 .local/
+# Local Django state: the SQLite file, generated SECRET_KEY and upload bytes.
+var/
 node_modules/
 files/
 uploads/

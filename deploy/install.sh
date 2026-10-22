@@ -11,6 +11,12 @@ test -f "$nginx_config"
 command -v python3 >/dev/null
 command -v nginx >/dev/null
 command -v systemctl >/dev/null
+# starfield-django and starfield-api both bind 127.0.0.1:8091; installing this
+# one over a running Django service would take the port away from the live API.
+if systemctl is-active --quiet starfield-django; then
+    echo 'starfield-django 正在占用 8091，先 systemctl disable --now starfield-django 再运行本脚本。'
+    exit 1
+fi
 python3 -c 'import sys, sqlite3, hashlib; assert sys.version_info >= (3,10); hashlib.scrypt(b"probe",salt=b"0123456789abcdef",n=32768,r=8,p=3,maxmem=67108864)'
 nginx -t
 
@@ -22,6 +28,7 @@ python3 "$package_dir/deploy/configure_nginx.py" "$nginx_config" "$backup_dir/ng
 cp -a "$nginx_config" "$backup_dir/starfield.conf"
 if [ -e /etc/nginx/snippets/starfield-api.conf ]; then cp -a /etc/nginx/snippets/starfield-api.conf "$backup_dir/api-snippet.conf"; fi
 if [ -e /etc/systemd/system/starfield-api.service ]; then cp -a /etc/systemd/system/starfield-api.service "$backup_dir/starfield-api.service"; fi
+if [ -e /etc/systemd/system/starfield-django.service ]; then cp -a /etc/systemd/system/starfield-django.service "$backup_dir/starfield-django.service"; fi
 if [ -L /opt/starfield/current ]; then readlink /opt/starfield/current > "$backup_dir/previous-release.txt"; fi
 if systemctl is-active --quiet starfield-api; then touch "$backup_dir/was-active"; fi
 if [ -d /var/www/starfield ]; then tar -czf "$backup_dir/web.tar.gz" -C /var/www/starfield .; fi
@@ -32,6 +39,7 @@ rollback() {
     cp -a "$backup_dir/starfield.conf" "$nginx_config"
     if [ -e "$backup_dir/api-snippet.conf" ]; then cp -a "$backup_dir/api-snippet.conf" /etc/nginx/snippets/starfield-api.conf; else rm -f /etc/nginx/snippets/starfield-api.conf; fi
     if [ -e "$backup_dir/starfield-api.service" ]; then cp -a "$backup_dir/starfield-api.service" /etc/systemd/system/starfield-api.service; fi
+    if [ -e "$backup_dir/starfield-django.service" ]; then cp -a "$backup_dir/starfield-django.service" /etc/systemd/system/starfield-django.service; fi
     if [ -s "$backup_dir/previous-release.txt" ]; then
         previous_release="$(cat "$backup_dir/previous-release.txt")"
         ln -sfn "$previous_release" /opt/starfield/.current-rollback

@@ -77,6 +77,90 @@ class AccountHTTPTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def duplicated(self, method, path, name, value=None, data=None):
+        """Send one envelope header twice and return (status, body).
+
+        http.client rejects a repeated header through request(), so the raw
+        putrequest/putheader path is used.  Both implementations read Origin,
+        Content-Type and Content-Length with get_all() and must refuse a
+        repeated value: two Content-Length lines are the classic smuggling
+        primitive.
+        """
+        body = json.dumps(data if data is not None else {}).encode()
+        if value is None:
+            value = str(len(body))
+        for attempt in (0, 1):
+            conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=15)
+            try:
+                conn.putrequest(method, path, skip_accept_encoding=True)
+                conn.putheader(name, value)
+                conn.putheader(name, value)
+                if name != "Origin":
+                    conn.putheader("Origin", ORIGIN)
+                if name != "Content-Type":
+                    conn.putheader("Content-Type", "application/json")
+                if name != "Content-Length":
+                    conn.putheader("Content-Length", str(len(body)))
+                conn.endheaders()
+                conn.send(body)
+                response = conn.getresponse()
+                content = response.read()
+                return response.status, json.loads(content) if content else None
+            except (ConnectionAbortedError, ConnectionResetError):
+                if attempt:
+                    raise
+            finally:
+                conn.close()
+
+    def test_repeated_envelope_headers_are_rejected(self):
+        self.register()
+        cases = [("Origin", ORIGIN, 403, "origin"),
+                 ("Content-Type", "application/json", 415, "content_type"),
+                 ("Content-Length", None, 400, "invalid_body")]
+        for name, value, status, code in cases:
+            with self.subTest(name):
+                got_status, got_body = self.duplicated("POST", "/api/auth/login", name, value,
+                                                       {"username": "tester_1",
+                                                        "password": "correct horse battery"})
+                self.assertEqual(got_status, status, got_body)
+                self.assertEqual(got_body["code"], code)
+        # A repeated header must never reach the handler: the account is intact.
+        self.assertEqual(self.request("GET", "/api/session")[0], 200)
+
+    def raw_get(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=15)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            return response, response.read()
+        finally:
+            conn.close()
+
+    def test_transport_headers_match_the_legacy_service(self):
+        """Status line, Server, Connection and Content-Length stay on the wire.
+
+        The legacy handler was BaseHTTPRequestHandler with protocol_version
+        HTTP/1.1, server_version StarfieldAPI and an explicit Connection: close
+        plus Content-Length on every answer.  wsgiref defaults to HTTP/1.0 and
+        computes Content-Length only for a list result, so a Django migration
+        has to restore each of these deliberately.
+        """
+        response, body = self.raw_get("/api/health")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.version, 11, "HTTP/1.1 status line")
+        # The legacy handler built "StarfieldAPI " out of server_version plus an
+        # empty sys_version, so only the trailing space differs.
+        self.assertEqual(response.getheader("Server").strip(), "StarfieldAPI")
+        self.assertEqual(response.getheader("Connection"), "close")
+        self.assertEqual(response.getheader("Content-Length"), str(len(body)))
+        self.assertEqual(json.loads(body), {"ok": True})
+        # Error envelopes are sized too, which is what lets a client reuse the
+        # connection state and what the legacy send_bytes always did.
+        response, body = self.raw_get("/no-such-page")
+        self.assertEqual(response.status, 404)
+        self.assertEqual(response.getheader("Content-Length"), str(len(body)))
+        self.assertEqual(json.loads(body)["code"], "not_found")
+
     def register(self, username="tester_1", password="correct horse battery"):
         status, headers, body = self.request("POST", "/api/auth/register", {"username": username, "password": password})
         self.assertEqual(status, 201, body)

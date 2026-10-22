@@ -51,19 +51,25 @@ def check_host(host):
 
 
 def applied(database):
-    """True when 0001_initial is recorded, False when the schema is missing."""
-    import sqlite3
+    """True when no migration is pending, False when the schema is missing.
+
+    Looking for api.0001_initial alone stopped being an answer once 0002 added
+    the spaces indexes: a database faked into 0001 starts happily and then
+    fails at request time on the missing ON CONFLICT unique index.  The
+    migration plan is the authority, and any database this cannot inspect
+    (no file, no django_migrations) is reported as not ready.
+    """
     if not pathlib.Path(database).exists():
         return False
-    with sqlite3.connect(database) as db:
-        rows = db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='django_migrations'"
-        ).fetchall()
-        if not rows:
-            return False
-        return db.execute(
-            "SELECT 1 FROM django_migrations WHERE app='api' AND name='0001_initial'"
-        ).fetchone() is not None
+    from django.db import connections
+    from django.db.migrations.executor import MigrationExecutor
+
+    try:
+        executor = MigrationExecutor(connections["default"])
+        pending = executor.migration_plan(executor.loader.graph.leaf_nodes())
+    except Exception:
+        return False
+    return not pending
 
 
 def main(argv=None):
@@ -112,7 +118,7 @@ def main(argv=None):
         connections.close_all()
     elif not applied(database):
         raise SystemExit(
-            "database has no api.0001_initial schema: " + str(database) + "\n"
+            "database is missing pending migrations: " + str(database) + "\n"
             "run `python manage.py migrate --fake-initial` once to adopt an "
             "existing database, or `python manage.py migrate` for a new one; "
             "or pass --migrate to do it here")

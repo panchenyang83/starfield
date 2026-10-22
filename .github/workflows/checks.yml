@@ -38,6 +38,8 @@ jobs:
           python manage.py makemigrations --check --dry-run
       - name: Django tests
         run: python -m unittest tests.test_django_scaffold -v
+      - name: Secret key handling
+        run: python -m unittest tests.test_secret_key -v
       - name: API contracts against Django (accounts, spaces, files, deletion)
         run: python -m unittest tests.test_accounts_django -v
       - name: Concurrency gate and degraded paths
@@ -73,7 +75,16 @@ jobs:
           db = sqlite3.connect("legacy.sqlite3")
           assert db.execute("SELECT username FROM users").fetchall() == [("alice",)], "user lost"
           assert db.execute("SELECT node_id, revision FROM nodes").fetchall() == [("user-1", 7)], "node changed"
-          assert db.execute("SELECT app, name FROM django_migrations").fetchall() == [("api", "0001_initial")]
+          # 0001 is faked over the legacy tables; 0002 then runs for real because a
+          # fake-initial never executes the AddIndex/AddConstraint inside 0001.
+          assert sorted(db.execute("SELECT app, name FROM django_migrations").fetchall()) == [
+              ("api", "0001_initial"), ("api", "0002_space_indexes")]
+          indexes = {}
+          for _seq, name, unique, _origin, _partial in db.execute('PRAGMA index_list("spaces")'):
+              columns = tuple(row[2] for row in db.execute('PRAGMA index_info("%s")' % name))
+              indexes[name] = (bool(unique), columns)
+          assert indexes.get("spaces_parent") == (False, ("parent_id",)), indexes
+          assert (True, ("owner_id", "legacy_key")) in indexes.values(), indexes
           tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
           expected = {"users", "sessions", "nodes", "deleted_nodes", "rate_limits", "spaces",
                       "space_files", "space_uploads", "file_gc", "django_migrations"}

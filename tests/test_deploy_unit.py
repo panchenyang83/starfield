@@ -3,6 +3,8 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 UNIT = ROOT / "deploy" / "starfield-django.service"
+SWITCH = ROOT / "deploy" / "switch_to_django.sh"
+INSTALL = ROOT / "deploy" / "install.sh"
 
 
 class DeployUnitTests(unittest.TestCase):
@@ -35,6 +37,35 @@ class DeployUnitTests(unittest.TestCase):
                         "ReadWritePaths=/var/lib/starfield", "UMask=0077",
                         "Restart=on-failure", "StartLimitBurst=3"]:
             self.assertIn(setting, text, setting)
+
+    def test_switch_script_moves_the_same_port_between_the_two_units(self):
+        text = SWITCH.read_text(encoding="utf-8")
+        self.assertIn("systemctl disable starfield-api", text)
+        self.assertIn("systemctl enable starfield-django", text)
+        self.assertIn("http://127.0.0.1:8091/api/health", text)
+        # The migration steps are the ones the unit also runs, in the same order.
+        self.assertIn("verify_legacy_schema", text)
+        self.assertIn("migrate --fake-initial", text)
+        self.assertLess(text.index("verify_legacy_schema"),
+                        text.index("systemctl enable starfield-django"))
+        # A failed switch must put the legacy service back on the port.
+        self.assertIn("rollback()", text)
+        self.assertIn("systemctl enable --now starfield-api", text)
+
+    def test_switch_script_and_unit_agree_on_the_default_venv(self):
+        self.assertIn("/opt/starfield/venv/bin/python", UNIT.read_text(encoding="utf-8"))
+        text = SWITCH.read_text(encoding="utf-8")
+        self.assertIn('STARFIELD_VENV:-/opt/starfield/venv', text)
+        # The unit hard-codes the venv, so the switch has to rewrite it.
+        self.assertIn("sed", text)
+        self.assertIn("/opt/starfield/venv", text)
+
+    def test_install_script_refuses_to_fight_over_the_port(self):
+        text = INSTALL.read_text(encoding="utf-8")
+        self.assertIn("starfield-django", text)
+        self.assertIn("正在占用 8091", text)
+        # Backing up the other unit keeps a rollback honest.
+        self.assertIn('backup_dir/starfield-django.service', text)
 
 
 if __name__ == "__main__":

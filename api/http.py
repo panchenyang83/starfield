@@ -158,23 +158,35 @@ def finite_json_float(value):
     return number
 
 
+def duplicates(request):
+    """Header names the client repeated in one request.
+
+    The legacy service read every envelope header with get_all() and rejected a
+    repeated value, which is what stops a smuggled second Origin or
+    Content-Length.  starfield.server records the count because WSGI collapses
+    repeated headers into a single environ value.
+    """
+    return request.META.get("STARFIELD_DUPLICATE_HEADERS") or ()
+
+
 def read_body(request, maximum=MAX_BODY, authorize=False):
     """Validate envelope, authenticate, then read and strictly parse JSON."""
+    repeated = duplicates(request)
     origin = request.META.get("HTTP_ORIGIN")
-    if origin != SITE.origin:
+    if "Origin" in repeated or origin != SITE.origin:
         raise APIError(403, "origin", "请求来源无效，请从本站页面操作。")
     site = request.META.get("HTTP_SEC_FETCH_SITE")
     if site not in (None, "same-origin", "none"):
         raise APIError(403, "origin", "请求来源无效。")
     content_type = request.META.get("CONTENT_TYPE", "")
-    if content_type.split(";", 1)[0].strip().lower() != "application/json":
+    if "Content-Type" in repeated or content_type.split(";", 1)[0].strip().lower() != "application/json":
         raise APIError(415, "content_type", "请使用 JSON 格式提交。")
-    if request.META.get("HTTP_TRANSFER_ENCODING"):
+    if "Transfer-Encoding" in repeated or request.META.get("HTTP_TRANSFER_ENCODING"):
         raise APIError(400, "invalid_body", "请求格式不正确。")
     lengths = request.META.get("CONTENT_LENGTH") or ""
     # str.isdigit() also accepts characters such as "\u00b2" that int() rejects;
     # the legacy service accepted ASCII digits only.
-    if not re.fullmatch(r"[0-9]{1,10}", lengths):
+    if "Content-Length" in repeated or not re.fullmatch(r"[0-9]{1,10}", lengths):
         raise APIError(400, "invalid_body", "请求长度无效。")
     length = int(lengths)
     if length > maximum:
