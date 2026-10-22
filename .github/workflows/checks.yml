@@ -38,6 +38,8 @@ jobs:
           python manage.py makemigrations --check --dry-run
       - name: Django tests
         run: python -m unittest tests.test_django_scaffold -v
+      - name: Account contracts against Django
+        run: python -m unittest tests.test_accounts_django -v
       - name: Adopt an existing database
         run: |
           python -c "from tests.legacy_database import create; create('legacy.sqlite3')"

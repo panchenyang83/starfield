@@ -46,7 +46,10 @@ def columns(path):
 class DjangoScaffoldTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        call_command("migrate", verbosity=0)
+        # Another test module may have pointed the ORM elsewhere; re-pin ours.
+        from starfield.testing import configure_database
+
+        configure_database(os.environ["STARFIELD_DATABASE"])
 
     def test_health_probe_matches_the_contract(self):
         response = Client().get("/api/health")

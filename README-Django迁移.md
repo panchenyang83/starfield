@@ -7,8 +7,8 @@
 
 | 阶段 | 分支 | 内容 | 状态 |
 | --- | --- | --- | --- |
-| 1 | `feature/django-scaffold` | 工程骨架、9 张表 models、初始 migration、CI | 进行中 |
-| 2 | `feature/django-accounts` | 账号、会话、星图接口迁到 ORM，旧新双跑同一套用例 | 待开始 |
+| 1 | `feature/django-scaffold` | 工程骨架、9 张表 models、初始 migration、CI | 已提交 PR |
+| 2 | `feature/django-accounts` | 账号、会话、星图接口迁到 ORM，旧新双跑同一套用例 | 进行中 |
 | 3 | `feature/django-spaces-files` | 空间、上传、文件、删除迁移；venv + gunicorn 部署切换 | 待开始 |
 
 阶段 1 只新增 Django 工程，**不改变线上行为**：systemd 与 Nginx 仍然指向
@@ -54,7 +54,27 @@ Django 自己的 `django_migrations` 记录表。切换前请先备份 `/var/lib
 Python 3.10+ 与 `pip install -r requirements.txt`，阶段 3 会同步更新
 `README.md`、`CONTRIBUTING.md`、`deploy/` 与 CI 的说明。
 
+## 账号与会话（阶段 2）
+
+`/api/health`、`/api/session`、`/api/nodes`、`/api/nodes/<id>`、
+`/api/auth/{register,login,logout,password}`、`/api/me/node` 已由 Django 实现：
+
+- `api/security.py` 原样保留 scrypt 参数、7 天会话与 CSRF 派生方式，旧密码与旧 cookie 继续有效；
+- `api/http.py` 复刻请求信封校验顺序（Origin → Sec-Fetch-Site → Content-Type →
+  Transfer-Encoding → Content-Length → 认证 → 读取 → 严格 JSON）；
+- `api/service.py` 用 ORM 重写存取逻辑，限流、会话上限 10 条、revision 冲突等语义不变；
+- SQLite 事务模式改为 `IMMEDIATE`（`settings.DATABASES` 的 `transaction_mode`），
+  并发写入时第二个请求会先等到写锁、再读到新 revision 并返回 409，与旧实现一致；
+- 公开列表仍然只返回不带 `html` 的摘要，并沿用空间可见性过滤。
+
+未迁移的部分（`/api/spaces/*`、`/api/uploads/*`、文件与删除、静态预览）仍由
+`backend/` 提供，阶段 3 处理；两套实现共用同一个数据库文件，因此不要同时对外
+暴露两个进程写同一目录。
+
 ## 测试
 
-`tests/test_django_scaffold.py` 在安装了 Django 时验证健康探针与
-migration 与旧库的表结构一致性；没有安装 Django 的环境（旧 CI）会跳过该文件。
+`tests/test_django_scaffold.py` 在安装了 Django 时验证健康探针与 migration 与旧库的
+表结构一致性。`tests/test_accounts_django.py` 是**影子套件**：它复用
+`tests/test_accounts.py` 的全部契约用例，只把服务器工厂换成
+`starfield/testing.py`（wsgiref 承载 Django WSGI，真 HTTP），所以旧实现与 Django
+实现必须同时满足同一份规格。没有安装 Django 的环境（旧 CI job）会跳过这两个文件。

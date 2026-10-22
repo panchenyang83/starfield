@@ -34,7 +34,9 @@ DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": os.environ.get("STARFIELD_DATABASE", str(BASE_DIR / "var" / "starfield.sqlite3")),
-        "OPTIONS": {"timeout": 5},
+        # IMMEDIATE takes the write lock at BEGIN, which is what makes the
+        # revision check in save_node race-free across threads and workers.
+        "OPTIONS": {"timeout": 5, "transaction_mode": "IMMEDIATE"},
     }
 }
 
