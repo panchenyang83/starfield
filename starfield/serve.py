@@ -93,8 +93,6 @@ def main(argv=None):
     from django.core.management import call_command
     from django.db import connections
 
-    from api.http import SITE
-
     database = settings.DATABASES["default"]["NAME"]
     if args.migrate:
         call_command("migrate", verbosity=1, interactive=False)
@@ -106,12 +104,19 @@ def main(argv=None):
             "existing database, or `python manage.py migrate` for a new one; "
             "or pass --migrate to do it here")
 
-    SITE.configure(origin, secure)
-
     from wsgiref.simple_server import make_server
 
     from starfield.server import StarfieldHandler, ThreadingWSGIServer
     from starfield.wsgi import application
+
+    # Importing the WSGI entry point configures the site from the environment
+    # (STARFIELD_ORIGIN, else the production origin).  The flags on this command
+    # line are the authority for this process, so they are applied afterwards:
+    # otherwise --dev would still enforce the HTTPS origin and the Secure
+    # __Host- cookie, and every POST would be refused with 403 origin.
+    from api.http import SITE
+
+    SITE.configure(origin, secure)
 
     server = make_server(args.host, args.port, application,
                          server_class=ThreadingWSGIServer,

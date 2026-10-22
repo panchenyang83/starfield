@@ -472,6 +472,15 @@ starfield-maintain.timer`。
   过期回收；缓存键经 socket 往返；**两个子进程**各自取重槽并记录“同时持有者”计数
   （脚本不原子时会出现 2 → 子进程以 1 退出），验证跨进程互斥；连不上端口时闸门降级、
   缓存当未命中、限流退回 SQLite。
+- `tests/test_process_gates.py`：起**两个真实的 `starfield/serve.py` 进程**共用一个
+  `fakeredis` TCP 服务器，从测试进程里拿走租约，然后验证：健康检查两边都 200；重槽被占时
+  两边的 `/api/session` 都 503 busy 且 `/api/health` 仍 200；工作槽占满时两边都 503
+  overloaded；注册额度跨两台服务器累计（第 6 次 429）。中间件与请求路径确实查询共享租约，
+  而不只是闸门对象本身。
+- `tests/test_serve_entry.py`：真起 `serve.py --dev --migrate`，并在环境里故意留一个
+  生产 `STARFIELD_ORIGIN`，验证命令行参数仍然生效：开发源能注册（201、Cookie 是
+  `starfield_session=` 而不是 `__Host-`、不带 `Secure`）、缺 `Origin` 仍是 403
+  origin、`/tools` 面板在开发模式下 200。
 - `tests/test_backup_script.py`：`deploy/backup.sh` 用真实旧库跑一遍——副本可打开且数据完整、
   `0600`、`files/` 快照、按保留份数清理、库不存在时失败而不是写空副本。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
@@ -481,6 +490,7 @@ CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的
 检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、缓存与限流用例、
 真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例
 （`pip install fakeredis lupa`，仅该步骤安装）、
+两个真实 HTTP 服务器共享一套 Redis 租约的用例与 `serve.py --dev` 入口用例、
 部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本用例、`starfield/serve.py` 的
 真实启动探针（含 `Server` 头与尾斜杠 404）以及 gunicorn 的生产路径探针，
 最后接管既有库：造一个旧实现的库，先 `verify_legacy_schema` 再 `--fake-initial`，
