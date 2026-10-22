@@ -25,6 +25,14 @@ ALLOWED_HOSTS = ["*"]
 
 INSTALLED_APPS = ["api.apps.ApiConfig"]
 
+# Only the opt-in /tools panel renders templates; the public API is JSON.
+TEMPLATES = [{
+    "BACKEND": "django.template.backends.django.DjangoTemplates",
+    "DIRS": [str(BASE_DIR / "templates")],
+    "APP_DIRS": False,
+    "OPTIONS": {"autoescape": True},
+}]
+
 MIDDLEWARE = ["api.middleware.SecurityHeadersMiddleware"]
 
 ROOT_URLCONF = "starfield.urls"
@@ -61,7 +69,10 @@ LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
     "handlers": {"stderr": {"class": "logging.StreamHandler"}},
-    "loggers": {"django": {"handlers": ["stderr"], "level": "ERROR"}},
+    # The API answers 5xx itself and logs the internal case; Django's own
+    # "Service Unavailable" line for every 503 would only add noise.
+    "loggers": {"django": {"handlers": ["stderr"], "level": "ERROR"},
+                "django.request": {"handlers": ["stderr"], "level": "CRITICAL"}},
 }
 
 from django.db.backends.signals import connection_created

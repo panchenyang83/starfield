@@ -11,6 +11,7 @@
 | 1 | `feature/django-scaffold` | 工程骨架、9 张表 models、初始 migration、CI | 已提交 PR |
 | 2 | `feature/django-accounts` | 账号、会话、星图接口迁到 ORM，旧新双跑同一套用例 | 已提交 PR |
 | 3 | `feature/django-spaces-files` | 空间、上传、文件、删除、静态预览迁移；systemd 切换 | 已提交 PR |
+| 4 | `feature/django-tools` | 并发闸门、读超时、慢请求防护；`/tools` 运维面板；旧库结构校验 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -30,7 +31,12 @@ api/service.py                   账号、会话、星图存取
 api/spaces.py                    空间树与可见性
 api/files.py                     分片上传、磁盘配额、文件读取
 api/deletion.py                  删除预览与级联删除
-api/views.py                     路由与响应，含静态预览
+api/views.py                     路由与响应，含静态预览、并发闸门与超时
+api/tools.py                     只读运维面板（HTMX + Alpine）
+api/tool_urls.py                 面板路由
+api/tool_assets/                 仓库自带的 htmx.min.js / alpine.min.js
+api/management/commands/verify_legacy_schema.py  接管前的旧库结构校验
+templates/tools/                 面板模板（服务端渲染，无前端构建）
 deploy/starfield-django.service  新的 systemd 单元（端口与旧单元相同）
 backend/                         旧实现，阶段 3 之后仍可用于回滚
 ```
@@ -53,12 +59,16 @@ backend/                         旧实现，阶段 3 之后仍可用于回滚
 
 ## 接管已有数据库
 
-初始 migration 与旧库的表结构逐列一致，所以已有数据库直接：
+初始 migration 与旧库的表结构逐列一致，但 `--fake-initial` **只看表名**：它不比对
+列、类型、索引或约束，漂移的旧库会被静默接管、直到请求时才报错。所以先校验、再接管：
 
-    STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3 \
-      python manage.py migrate --fake-initial
+    export STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3
+    python manage.py verify_legacy_schema      # 不一致就非零退出，先修库再继续
+    python manage.py migrate --fake-initial
 
-`--fake-initial` 会在检测到同名表时跳过建表，**不动任何已有数据**；只新增
+`verify_legacy_schema` 比对 9 张表的列名、声明类型、非唯一索引（`sessions_user`、
+`spaces_parent`）与 `(owner_id, legacy_key)` 唯一索引，任何差异都会逐条列出。
+`--fake-initial` 随后只在同名表存在时跳过建表，**不动任何已有数据**；只新增
 Django 自己的 `django_migrations` 记录表。切换前请先备份 `/var/lib/starfield`。
 
 ## 依赖约定
@@ -94,6 +104,45 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
 只有在 `--dev` 下 `starfield/serve.py` 才会从 `dist/` 提供静态预览，并且仍然拒绝
 `..`、`.` 段与目录外路径。
 
+## 并发与超时
+
+旧实现有两道进程内的闸门，Django 侧按同一语义实现（单进程对应一个 systemd 单元）：
+
+- **工作线程闸门** `starfield/testing.py` 的 `ThreadingWSGIServer.worker_slots`：
+  最多 4 个请求同时在处理，第 5 个直接收到
+  `503 {"error":"服务繁忙，请稍后再试。","code":"overloaded"}` 与 `Retry-After: 3`，
+  而不是无限拉起线程。拒绝时会先把客户端已发出的字节读掉再关闭连接，否则
+  Windows 会发 RST，客户端看到的是连接被重置而不是 503。
+- **重请求闸门** `api/views.py` 的 `HEAVY_SLOTS`（1 个槽、最多等 5 秒）：`PUT`、
+  `/api/session`、登录/改密、`/api/spaces/*`、`/api/uploads/*`、
+  `GET /api/nodes/<id>` 需要它；拿不到槽返回
+  `503 {"error":"服务正在处理较大的星系，请稍后重试。","code":"busy"}`。
+- **读正文超时**：每个连接 15 秒（`REQUEST_TIMEOUT`），超时返回
+  `408 {"error":"提交超时，请重试。","code":"timeout"}`；`Content-Length` 只接受
+  ASCII 数字，其余一律 400。
+
+数据库连接池不在进程内共享；Django 的 `sqlite3` 错误统一翻译成
+`503 {"code":"storage"}`，不会漏成 500。
+
+## 运维面板 /tools
+
+一个只读的运维面板，用 Django 模板 + HTMX（局部刷新）+ Alpine（状态），
+**不需要 Node 构建**，脚本从仓库自带的 `api/tool_assets/` 提供：
+
+    .venv/bin/python starfield/serve.py --dev --migrate --port 8092   # 本地
+
+生产环境默认关闭（未启用时 `/tools` 与所有子路径都返回 404）：
+
+    STARFIELD_TOOLS=1 STARFIELD_TOOLS_TOKEN=... \
+      .venv/bin/python starfield/serve.py --tools ...
+
+- 面板只读：只跑 `PRAGMA`、`COUNT(*)` 与 `LIMIT` 查询，没有任何写入口。
+- HTTPS 模式下除环境变量外还要求令牌：`?token=...` 或 `X-Tools-Token` 头，
+  用 `hmac.compare_digest` 比较；没设令牌则整个面板 404。
+- 响应带 `Cache-Control: no-store`、`X-Frame-Options: DENY` 与
+  `CSP: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'`。
+- 用户名在页面上打码（`op************`），不显示哈希、Cookie 或节点正文。
+
 ## 部署切换
 
 单元文件端口与旧单元相同（`127.0.0.1:8091`），所以 Nginx 片段不需要改动。
@@ -104,7 +153,9 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
     # 2. 准备解释器；旧服务不装依赖，所以单独一个 venv
     sudo python3 -m venv /opt/starfield/venv
     sudo /opt/starfield/venv/bin/pip install -r /opt/starfield/current/requirements.txt
-    # 3. 接管既有库（幂等；全新库会正常建表）
+    # 3. 先校验旧库结构，再接管（幂等；全新库会正常建表）
+    sudo -u starfield STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3 \
+      /opt/starfield/venv/bin/python /opt/starfield/current/manage.py verify_legacy_schema
     sudo -u starfield STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3 \
       /opt/starfield/venv/bin/python /opt/starfield/current/manage.py migrate --fake-initial
     # 4. 安装新单元并切换
@@ -136,8 +187,14 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
 - `tests/test_accounts_django.py`：**影子套件**，继承 `tests/test_accounts.py`、
   `tests/test_space_http.py`、`tests/test_deletion_http.py` 的全部契约用例，只把
   服务器工厂换成 `starfield/testing.py`（wsgiref 承载 Django WSGI，真 HTTP）。
-- 本地全量：`python -m unittest discover -s tests -p "test_*.py"` 共 100 个用例。
+- `tests/test_django_hardening.py`：并发闸门（503 overloaded / 503 busy）、DB 错误翻译成
+  503 storage、公开列表不传 viewer、
+  `Content-Length` 只收 ASCII 数字、读超时 408。
+- `tests/test_tools.py`：面板默认 404、模板渲染、打码、搜索过滤、静态脚本白名单。
+- `tests/test_verify_schema.py`：校验命令接受健康旧库，并对丢索引、丢列的库报错。
+- 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
 
 CI 的 `checks` job 不安装 Django，运行旧实现套件；`django` job 安装
 `requirements.txt` 后运行 `manage.py check`、migration 漂移检查、影子套件、
-接管既有库的断言，以及 `starfield/serve.py` 的真实启动探针。
+面板与降级路径用例、结构校验用例、接管既有库的断言（先 `verify_legacy_schema`
+再 `--fake-initial`），以及 `starfield/serve.py` 的真实启动探针。

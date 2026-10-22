@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>星屿 · 运维面板</title>
+  <script src="/tools/assets/htmx.min.js"></script>
+  <script src="/tools/assets/alpine.min.js" defer></script>
+  <style>
+    :root { color-scheme: dark; --bg: #0b1020; --panel: #141b34; --line: #26304f;
+            --text: #e6e9ff; --muted: #8f9bc4; --accent: #7dd3fc; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+           font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 16px; }
+    h1 { font-size: 18px; margin: 0; letter-spacing: .06em; }
+    h1 span { color: var(--accent); }
+    .hint { color: var(--muted); font-size: 12px; }
+    .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+           margin-bottom: 16px; padding: 12px; background: var(--panel);
+           border: 1px solid var(--line); border-radius: 10px; }
+    .bar label { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+    input[type="search"] { flex: 1 1 220px; min-width: 180px; padding: 6px 10px;
+           border-radius: 8px; border: 1px solid var(--line); background: #0d1428; color: var(--text); }
+    button { padding: 6px 14px; border-radius: 8px; border: 1px solid var(--line);
+           background: #1d2848; color: var(--text); cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    .status { color: var(--muted); font-size: 12px; margin-left: auto; }
+    #stats { display: grid; gap: 14px; }
+    .card { background: var(--panel); border: 1px solid var(--line);
+            border-radius: 10px; padding: 12px 14px; }
+    .card h2 { font-size: 12px; margin: 0 0 8px; color: var(--muted);
+               letter-spacing: .12em; text-transform: uppercase; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+    .metric { background: #0d1428; border-radius: 8px; padding: 8px 10px; }
+    .metric b { display: block; font-size: 18px; color: var(--accent); font-variant-numeric: tabular-nums; }
+    .metric span { color: var(--muted); font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #1e2743; }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; }
+    td.num, th.num { text-align: right; }
+    code { color: var(--accent); }
+    .empty { color: var(--muted); font-size: 12px; }
+    .flash { animation: flash .6s ease-out; }
+    @keyframes flash { from { opacity: .35; } to { opacity: 1; } }
+  </style>
+</head>
+<body x-data="panel()" x-init="init()">
+  <header>
+    <h1>星屿 <span>运维面板</span></h1>
+    <span class="hint">只读 · Django + HTMX + Alpine</span>
+  </header>
+
+  <div class="bar">
+    <label><input type="checkbox" x-model="auto"> 自动刷新（5 秒）</label>
+    <button type="button" @click="refresh()">立即刷新</button>
+    <input type="search" x-model="q" @input.debounce.300ms="refresh()"
+           placeholder="过滤表名 / 用户名 / 节点 ID">
+    <span class="status" x-text="status"></span>
+  </div>
+
+  <div id="stats" hx-get="/tools/stats/" hx-trigger="load" hx-swap="innerHTML">
+    <div class="card"><span class="empty">正在读取 SQLite…</span></div>
+  </div>
+
+  <script>
+    function panel() {
+      return {
+        auto: true,
+        q: "",
+        status: "加载中…",
+        timer: null,
+        init() {
+          this.$watch("auto", (value) => { this.stop(); if (value) { this.start(); } });
+          document.body.addEventListener("htmx:afterSwap", () => {
+            this.status = "已更新 " + new Date().toLocaleTimeString("zh-CN");
+          });
+          this.start();
+        },
+        start() {
+          this.stop();
+          this.timer = setInterval(() => this.refresh(true), 5000);
+        },
+        stop() {
+          if (this.timer !== null) { clearInterval(this.timer); this.timer = null; }
+        },
+        refresh() {
+          const query = this.q.trim();
+          const url = "/tools/stats/" + (query ? "?q=" + encodeURIComponent(query) : "");
+          htmx.ajax("GET", url, { target: "#stats", swap: "innerHTML" });
+        }
+      };
+    }
+  </script>
+</body>
+</html>

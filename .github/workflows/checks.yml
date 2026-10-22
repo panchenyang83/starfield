@@ -40,6 +40,12 @@ jobs:
         run: python -m unittest tests.test_django_scaffold -v
       - name: API contracts against Django (accounts, spaces, files, deletion)
         run: python -m unittest tests.test_accounts_django -v
+      - name: Concurrency gate and degraded paths
+        run: python -m unittest tests.test_django_hardening -v
+      - name: Read-only tools panel
+        run: python -m unittest tests.test_tools -v
+      - name: Schema verification command
+        run: python -m unittest tests.test_verify_schema -v
       - name: Production runner smoke test
         env:
           STARFIELD_DATABASE: ${{ github.workspace }}/var/serve-smoke.sqlite3
@@ -56,6 +62,7 @@ jobs:
       - name: Adopt an existing database
         run: |
           python -c "from tests.legacy_database import create; create('legacy.sqlite3')"
+          STARFIELD_DATABASE=legacy.sqlite3 python manage.py verify_legacy_schema
           STARFIELD_DATABASE=legacy.sqlite3 python manage.py migrate --fake-initial --noinput
           STARFIELD_DATABASE=legacy.sqlite3 python - <<'PY'
           import sqlite3

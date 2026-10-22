@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from django.conf import settings
+from django.db import Error as DjangoDatabaseError
 from django.http import FileResponse, HttpResponse
 
 from . import deletion as deletion_service
@@ -33,6 +34,13 @@ _DUMMY_HASH = hash_password("unusable-account-" + "x" * 32)
 # scrypt is deliberately expensive; cap concurrent hashing per process the way
 # the legacy server did, so a burst of logins cannot exhaust memory.
 AUTH_SLOTS = threading.BoundedSemaphore(2)
+
+# The legacy service serialised one "heavy" request per process: full renders,
+# uploads, logins and single-node reads waited up to five seconds for the slot
+# and then answered 503 busy.  Without it a burst of 12 MiB saves would parse
+# and allocate concurrently.
+HEAVY_SLOTS = threading.BoundedSemaphore(1)
+HEAVY_TIMEOUT = 5
 
 BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
 MAX_REVISION = 2**53 - 1
@@ -142,8 +150,10 @@ def _viewer(request):
 
 def nodes(request):
     published, truncated = service.list_nodes()
-    viewer = _viewer(request)
-    return json_response(200, {"nodes": [service.filter_node(node, viewer) for node in published],
+    # The legacy list is always the anonymous public summary: it passes no
+    # viewer, so an owner does not see private children here (the detail route
+    # is where ownership applies).
+    return json_response(200, {"nodes": [service.filter_node(node, None) for node in published],
                                "truncated": truncated})
 
 
@@ -270,10 +280,22 @@ def route_path(path):
     return path.strip("/")
 
 
+def heavy(method, target):
+    """The routes the legacy service ran one at a time."""
+    return (method == "PUT" or target in ("session", "auth/login", "auth/password")
+            or target.startswith(("spaces/", "uploads/"))
+            or (method == "GET" and target.startswith("nodes/")))
+
+
 def api(request, path=""):
     """Single dispatch point so every failure keeps the legacy JSON envelope."""
+    acquired = False
     try:
         target = route_path(path)
+        if heavy(request.method, target):
+            acquired = HEAVY_SLOTS.acquire(timeout=HEAVY_TIMEOUT)
+            if not acquired:
+                raise APIError(503, "busy", "服务正在处理较大的星系，请稍后重试。", 3)
         if target.startswith(SPACE_PREFIXES):
             return spaces_dispatch(request, target)
         if request.method == "GET":
@@ -292,11 +314,16 @@ def api(request, path=""):
         return handler(request)
     except APIError as error:
         return error_response(error)
-    except sqlite3.Error:
+    except (sqlite3.Error, DjangoDatabaseError):
+        # Django wraps sqlite3 failures in django.db.utils.OperationalError,
+        # which does not inherit sqlite3.Error; both must answer 503 storage.
         return json_response(503, {"error": "数据服务暂时不可用，请稍后再试。", "code": "storage"})
     except Exception:  # noqa: BLE001 - the contract forbids leaking tracebacks
         print("Starfield internal request error.", file=sys.stderr)
         return json_response(500, {"error": "服务暂时出错，请稍后再试。", "code": "internal"})
+    finally:
+        if acquired:
+            HEAVY_SLOTS.release()
 
 
 def fallback(request, path=""):
@@ -306,4 +333,9 @@ def fallback(request, path=""):
         return serve_static(request, path)
     except APIError as error:
         return error_response(error)
+    except (sqlite3.Error, DjangoDatabaseError):
+        return json_response(503, {"error": "数据服务暂时不可用，请稍后再试。", "code": "storage"})
+    except Exception:  # noqa: BLE001
+        print("Starfield internal request error.", file=sys.stderr)
+        return json_response(500, {"error": "服务暂时出错，请稍后再试。", "code": "internal"})
 

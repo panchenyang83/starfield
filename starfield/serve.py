@@ -72,6 +72,9 @@ class ProductionHandler(WSGIRequestHandler):
 
     server_version = "StarfieldAPI"
     sys_version = ""
+    # Same 15-second body deadline as the legacy service: a client that stalls
+    # mid-request gets 408 instead of pinning a worker thread forever.
+    timeout = 15
 
     def log_message(self, *_args):
         pass
@@ -90,7 +93,15 @@ def main(argv=None):
                         help="Insecure cookie and local static preview; loopback origin only")
     parser.add_argument("--migrate", action="store_true",
                         help="Apply pending migrations before serving")
+    parser.add_argument("--tools", action="store_true",
+                        help="Enable the read-only /tools panel (secure mode also "
+                             "needs STARFIELD_TOOLS_TOKEN)")
     args = parser.parse_args(argv)
+
+    # --dev is the local operator environment, so the panel is on by default
+    # there; production must ask for it explicitly.
+    if args.dev or args.tools:
+        os.environ.setdefault("STARFIELD_TOOLS", "1")
 
     secure = not args.dev
     origin = args.origin or (

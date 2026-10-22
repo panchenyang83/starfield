@@ -1,0 +1,73 @@
+<div class="card flash">
+  <h2>概览</h2>
+  <div class="grid">
+    <div class="metric"><b>{{ summary.users }}</b><span>用户</span></div>
+    <div class="metric"><b>{{ summary.sessions }}</b><span>有效会话</span></div>
+    <div class="metric"><b>{{ summary.nodes }}</b><span>星图</span></div>
+    <div class="metric"><b>{{ summary.html }} MiB</b><span>星图 JSON 体积</span></div>
+    <div class="metric"><b>{{ summary.spaces }}</b><span>空间</span></div>
+    <div class="metric"><b>{{ summary.files }}</b><span>文件</span></div>
+    <div class="metric"><b>{{ summary.file_bytes }} MiB</b><span>文件体积</span></div>
+    <div class="metric"><b>{{ summary.uploads }}</b><span>进行中上传</span></div>
+    <div class="metric"><b>{{ summary.rate_limits }}</b><span>限流桶</span></div>
+    <div class="metric"><b>{{ summary.gc }}</b><span>待回收文件</span></div>
+  </div>
+  <p class="hint">数据库 <code>{{ db_path }}</code> · {{ db_size }} · journal={{ journal }} · 采集于 {{ now }}{% if query %} · 过滤「{{ query }}」{% endif %}</p>
+</div>
+
+<div class="card">
+  <h2>表行数</h2>
+  {% if tables %}
+  <table>
+    <thead><tr><th>表</th><th class="num">行数</th></tr></thead>
+    <tbody>
+    {% for row in tables %}
+      <tr><td><code>{{ row.name }}</code></td><td class="num">{{ row.count|default_if_none:"—" }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="empty">没有匹配的表。</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>最近迁移</h2>
+  {% if migrations %}
+  <table>
+    <thead><tr><th>应用</th><th>迁移</th><th>时间</th></tr></thead>
+    <tbody>
+    {% for row in migrations %}
+      <tr><td><code>{{ row.app }}</code></td><td>{{ row.name }}</td><td>{{ row.applied }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="empty">没有匹配的迁移记录。</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>最近注册（用户名打码）</h2>
+  {% if users %}
+  <table>
+    <thead><tr><th>用户</th><th>注册时间</th></tr></thead>
+    <tbody>
+    {% for row in users %}
+      <tr><td>{{ row.username }}</td><td>{{ row.created }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="empty">没有匹配的用户。</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>最近更新星图</h2>
+  {% if nodes %}
+  <table>
+    <thead><tr><th>节点</th><th class="num">revision</th><th class="num">字节</th><th>更新时间</th></tr></thead>
+    <tbody>
+    {% for row in nodes %}
+      <tr><td><code>{{ row.id }}</code></td><td class="num">{{ row.revision }}</td>
+          <td class="num">{{ row.size }}</td><td>{{ row.updated }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="empty">没有匹配的星图。</p>{% endif %}
+</div>

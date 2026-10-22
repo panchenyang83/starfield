@@ -9,6 +9,7 @@ import hmac
 import ipaddress
 import json
 import math
+import re
 
 from django.http import HttpResponse
 
@@ -171,7 +172,9 @@ def read_body(request, maximum=MAX_BODY, authorize=False):
     if request.META.get("HTTP_TRANSFER_ENCODING"):
         raise APIError(400, "invalid_body", "请求格式不正确。")
     lengths = request.META.get("CONTENT_LENGTH") or ""
-    if not lengths.isdigit() or len(lengths) > 10:
+    # str.isdigit() also accepts characters such as "\u00b2" that int() rejects;
+    # the legacy service accepted ASCII digits only.
+    if not re.fullmatch(r"[0-9]{1,10}", lengths):
         raise APIError(400, "invalid_body", "请求长度无效。")
     length = int(lengths)
     if length > maximum:
@@ -179,7 +182,12 @@ def read_body(request, maximum=MAX_BODY, authorize=False):
                    if maximum == MAX_BODY else "账号请求内容过大。")
         raise APIError(413, "body_too_large", message)
     authorized = require_session(request) if authorize else None
-    raw = request.read(length)
+    try:
+        raw = request.read(length)
+    except TimeoutError:
+        # wsgiref applies REQUEST_TIMEOUT to the connection; the legacy service
+        # answered 408 instead of blocking a worker thread forever.
+        raise APIError(408, "timeout", "提交超时，请重试。") from None
     if len(raw) != length:
         raise APIError(400, "invalid_body", "提交内容不完整。")
     try:
