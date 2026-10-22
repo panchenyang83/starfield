@@ -1,0 +1,197 @@
+"""Request parsing and JSON responses for the /api contract.
+
+The legacy service validates before it allocates: exact Origin, JSON content
+type, a bounded transfer size, duplicate-free JSON with bounded integers and no
+NaN, then authentication.  Every rule here keeps that behaviour so the account
+contract tests pass unchanged against this implementation.
+"""
+import hmac
+import ipaddress
+import json
+import math
+
+from django.http import HttpResponse
+
+from .security import APIError, SESSION_SECONDS, TOKEN, csrf_token, token_hash
+from .service import apply_rate_limit, current_user, session_state
+
+MAX_BODY = 12 * 1024 * 1024
+AUTH_BODY = 4096
+JSON_TYPES = ("application/json",)
+
+
+class Site:
+    """Per-deployment constants: public origin and cookie flavour."""
+
+    def __init__(self, origin="https://star.wmmath.xin", secure=True):
+        self.configure(origin, secure)
+
+    def configure(self, origin, secure):
+        self.origin = origin
+        self.secure = secure
+        self.cookie_name = "__Host-starfield_session" if secure else "starfield_session"
+
+
+SITE = Site()
+
+
+def json_response(status, body, cookie=None, headers=None):
+    encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    response = HttpResponse(encoded, status=status, content_type="application/json; charset=utf-8")
+    response["Cache-Control"] = "no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    if cookie is not None:
+        response["Set-Cookie"] = cookie
+    for name, value in (headers or {}).items():
+        response[name] = value
+    return response
+
+
+def session_cookie(token):
+    max_age = SESSION_SECONDS if token else 0
+    value = (SITE.cookie_name + "=" + token +
+             "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + str(max_age))
+    return value + ("; Secure" if SITE.secure else "")
+
+
+def error_response(error):
+    headers = {"Retry-After": str(max(1, error.retry_after))} if error.retry_after else None
+    return json_response(error.status, {"error": error.message, "code": error.code}, headers=headers)
+
+
+def bearer(request):
+    token = request.COOKIES.get(SITE.cookie_name)
+    return token if token and TOKEN.fullmatch(token) else None
+
+
+def require_session(request):
+    token = bearer(request)
+    user = current_user(token) if token else None
+    if user is None:
+        raise APIError(401, "session", "请先登录。")
+    csrf = request.META.get("HTTP_X_CSRF_TOKEN", "")
+    if not csrf.isascii() or not hmac.compare_digest(csrf_token(token), csrf):
+        raise APIError(403, "csrf", "页面验证已失效，请刷新后重试。")
+    return token, user
+
+
+def session_body(token):
+    user, node = session_state(token)
+    return {"user": user, "csrfToken": csrf_token(token) if user else None, "node": node}
+
+
+def real_ip(request):
+    peer = ipaddress.ip_address(request.META.get("REMOTE_ADDR") or "127.0.0.1")
+    forwarded = request.META.get("HTTP_X_REAL_IP") if peer.is_loopback and SITE.secure else None
+    try:
+        return str(ipaddress.ip_address(forwarded)) if forwarded else str(peer)
+    except ValueError:
+        return str(peer)
+
+
+def limit(request, action, name=None):
+    policies = {
+        "register": [("register:ip:" + real_ip(request), 5, 3600)],
+        "login": [("login:ip:" + real_ip(request), 30, 900),
+                  ("login:user:" + str(name), 8, 900)],
+        "password": [("password:ip:" + real_ip(request), 10, 900),
+                     ("password:user:" + str(name), 5, 900)],
+        "save": [("save:user:" + str(name), 120, 600)],
+    }
+    apply_rate_limit(policies[action])
+
+
+def reject_json_constant(_):
+    raise ValueError("Invalid JSON constant")
+
+
+def unique_json_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("Duplicate JSON key")
+        value[key] = item
+    return value
+
+
+def bounded_json_structure(text):
+    """Reject structural amplification before Python allocates a large graph.
+
+    HTML is one quoted JSON string, so its brackets, commas and braces do not
+    count against the budget.
+    """
+    quoted = escaped = False
+    depth = tokens = 0
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "{}[],:":
+            tokens += 1
+            if char in "[{":
+                depth += 1
+            elif char in "]}":
+                depth -= 1
+            if tokens > 2048 or depth > 16 or depth < 0:
+                raise ValueError("JSON structure is too large")
+
+
+def bounded_json_int(value):
+    if len(value) > 20:
+        raise ValueError("JSON integer too long")
+    return int(value)
+
+
+def finite_json_float(value):
+    if len(value) > 64:
+        raise ValueError("JSON number too long")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON number not finite")
+    return number
+
+
+def read_body(request, maximum=MAX_BODY, authorize=False):
+    """Validate envelope, authenticate, then read and strictly parse JSON."""
+    origin = request.META.get("HTTP_ORIGIN")
+    if origin != SITE.origin:
+        raise APIError(403, "origin", "请求来源无效，请从本站页面操作。")
+    site = request.META.get("HTTP_SEC_FETCH_SITE")
+    if site not in (None, "same-origin", "none"):
+        raise APIError(403, "origin", "请求来源无效。")
+    content_type = request.META.get("CONTENT_TYPE", "")
+    if content_type.split(";", 1)[0].strip().lower() != "application/json":
+        raise APIError(415, "content_type", "请使用 JSON 格式提交。")
+    if request.META.get("HTTP_TRANSFER_ENCODING"):
+        raise APIError(400, "invalid_body", "请求格式不正确。")
+    lengths = request.META.get("CONTENT_LENGTH") or ""
+    if not lengths.isdigit() or len(lengths) > 10:
+        raise APIError(400, "invalid_body", "请求长度无效。")
+    length = int(lengths)
+    if length > maximum:
+        message = ("请求内容最多 12 MiB，请缩小 HTML 文件后重试。"
+                   if maximum == MAX_BODY else "账号请求内容过大。")
+        raise APIError(413, "body_too_large", message)
+    authorized = require_session(request) if authorize else None
+    raw = request.read(length)
+    if len(raw) != length:
+        raise APIError(400, "invalid_body", "提交内容不完整。")
+    try:
+        decoded = raw.decode("utf-8")
+        bounded_json_structure(decoded)
+        value = json.loads(decoded, object_pairs_hook=unique_json_object,
+                           parse_constant=reject_json_constant,
+                           parse_int=bounded_json_int, parse_float=finite_json_float)
+        if not isinstance(value, dict):
+            raise ValueError()
+        # JSON escapes can carry lone surrogates that are not valid UTF-8.
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except (ValueError, UnicodeError, RecursionError):
+        raise APIError(400, "invalid_json", "提交的 JSON 内容无效。") from None
+    return value, authorized
