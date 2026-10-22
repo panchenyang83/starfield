@@ -174,7 +174,8 @@ class AdoptionTests(unittest.TestCase):
     def test_fake_initial_keeps_the_legacy_indexes_without_duplicating_them(self):
         self.adopt()
         self.assertEqual(named_indexes(self.path, "spaces"),
-                         {"spaces_parent": (False, ("parent_id",))})
+                         {"spaces_parent": (False, ("parent_id",)),
+                          "spaces_owner": (False, ("owner_id",))})
         found = spaces_indexes(self.path)
         self.assertIn((True, ("owner_id", "legacy_key")), found)
         self.assertIn((False, ("parent_id",)), found)

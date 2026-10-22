@@ -83,13 +83,36 @@ LOGGING = {
 
 from django.db.backends.signals import connection_created
 
+# NORMAL is the usual WAL setting: commits skip the per-transaction fsync, so a
+# power cut can lose the last transactions but never corrupts the file.  Set
+# STARFIELD_SQLITE_SYNCHRONOUS=FULL to pay the fsync on every commit again.
+_SYNCHRONOUS = os.environ.get("STARFIELD_SQLITE_SYNCHRONOUS", "NORMAL").upper()
+if _SYNCHRONOUS not in ("OFF", "NORMAL", "FULL", "EXTRA"):
+    _SYNCHRONOUS = "NORMAL"
+
 
 def _configure_sqlite(sender, connection, **kwargs):
-    """Keep the WAL journal used by the legacy service."""
+    """Apply the journal and cache pragmas the legacy service relied on.
+
+    WAL plus synchronous=NORMAL keeps the old durability/throughput balance: a
+    crash can lose the last transactions, never the database.  The caches and
+    the busy timeout are per connection, so they are re-applied on every new
+    connection; mmap_size turns reads of the hot tables into memory lookups.
+    """
     if connection.vendor != "sqlite":
         return
+    statements = (
+        "PRAGMA journal_mode=WAL",
+        "PRAGMA synchronous=" + _SYNCHRONOUS,
+        "PRAGMA busy_timeout=5000",
+        "PRAGMA cache_size=-32000",
+        "PRAGMA temp_store=MEMORY",
+        "PRAGMA mmap_size=268435456",
+        "PRAGMA wal_autocheckpoint=2000",
+    )
     with connection.cursor() as cursor:
-        cursor.execute("PRAGMA journal_mode=WAL")
+        for statement in statements:
+            cursor.execute(statement)
 
 
 connection_created.connect(_configure_sqlite)

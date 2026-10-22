@@ -154,7 +154,7 @@ def nodes(request):
     # The legacy list is always the anonymous public summary: it passes no
     # viewer, so an owner does not see private children here (the detail route
     # is where ownership applies).
-    return json_response(200, {"nodes": [service.filter_node(node, None) for node in published],
+    return json_response(200, {"nodes": service.filter_nodes(published, None),
                                "truncated": truncated})
 
 

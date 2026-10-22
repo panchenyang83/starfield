@@ -32,17 +32,31 @@ def indexes(cursor, table):
     return found
 
 
+# Indexes the legacy backend created itself.  A database that predates the
+# Django port has to have them; everything else in Meta.indexes is a later
+# performance index that migrations 0002/0003 add after adoption, so a missing
+# one is only a warning here.
+LEGACY_INDEXES = {
+    ("sessions", False, ("user_id",)),
+    ("spaces", False, ("parent_id",)),
+    ("spaces", True, ("owner_id", "legacy_key")),
+}
+
+
 def expected_indexes(model):
     for index in model._meta.indexes:
-        yield False, tuple(model._meta.get_field(name).column for name in index.fields)
+        # "-updated_at" is an ordering prefix, not part of the column name.
+        yield False, tuple(model._meta.get_field(name.lstrip("-")).column
+                           for name in index.fields)
     for constraint in model._meta.constraints:
         if constraint.__class__.__name__ == "UniqueConstraint" and constraint.fields:
             yield True, tuple(model._meta.get_field(name).column for name in constraint.fields)
 
 
 def inspect(cursor):
-    """Return a list of human readable mismatches; empty means compatible."""
+    """Return (blocking problems, non-blocking warnings) as human readable text."""
     problems = []
+    warnings = []
     cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
     tables = {row[0] for row in cursor.fetchall()}
     for model in apps.get_models():
@@ -63,10 +77,14 @@ def inspect(cursor):
                                 "，models 期望 " + expected[name])
         found = indexes(cursor, table)
         for unique, cols in expected_indexes(model):
-            if (unique, cols) not in found:
-                problems.append(table + " 缺少索引 (" + ", ".join(cols) + ")" +
-                                ("唯一" if unique else ""))
-    return problems
+            if (unique, cols) in found:
+                continue
+            text = table + " 缺少索引 (" + ", ".join(cols) + ")" + (" 唯一" if unique else "")
+            if (table, unique, cols) in LEGACY_INDEXES:
+                problems.append(text)
+            else:
+                warnings.append(text + "，migrate 之后会由 0002/0003 补建")
+    return problems, warnings
 
 
 class Command(BaseCommand):
@@ -79,8 +97,10 @@ class Command(BaseCommand):
         if options["database"] != "default":
             raise CommandError("只支持 default 数据库别名。")
         with connection.cursor() as cursor:
-            problems = inspect(cursor)
+            problems, warnings = inspect(cursor)
         if problems:
             raise CommandError("旧库结构与 models 不一致，不要执行 --fake-initial：\n  " +
                                "\n  ".join(problems))
+        for warning in warnings:
+            self.stdout.write(self.style.WARNING("警告：" + warning))
         self.stdout.write("旧库结构与 models 一致，可以执行 migrate --fake-initial 接管。")

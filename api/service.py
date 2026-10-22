@@ -5,12 +5,13 @@ transaction_mode in settings), which is what makes the revision check in
 save_node race-free: the second writer waits, then observes the new revision.
 """
 import hashlib
+import itertools
 import json
 import time
 import uuid
 
 from django.db import IntegrityError, transaction
-from django.db.models import F
+from django.db.models import Case, F, Value, When
 
 from .models import DeletedNode, Node, RateLimit, Session, Space, User
 from .security import APIError, SESSION_SECONDS, new_token
@@ -135,23 +136,42 @@ def get_node(node_id):
     return json.loads(data) if data else None
 
 
+# Every request used to DELETE the expired rows before counting; with one
+# request per page view that delete dominated the write transaction.  Counting
+# now refreshes expired rows in place and sweeps only once every N requests.
+CLEANUP_EVERY = 128
+_requests = itertools.count(1)
+
+
 def apply_rate_limit(policies):
     """Count attempts atomically; survive restarts and store only hashed identities."""
     now = int(time.time())
+    buckets = [(hashlib.sha256(identity.encode("utf-8")).hexdigest(), limit, seconds)
+               for identity, limit, seconds in policies]
     with transaction.atomic():
-        RateLimit.objects.filter(reset_at__lte=now).delete()
-        checked = []
-        for identity, limit, seconds in policies:
-            bucket = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-            row = RateLimit.objects.filter(bucket=bucket).values_list("count", "reset_at").first()
-            if row and row[0] >= limit:
-                raise APIError(429, "ratelimit", "尝试过于频繁，请稍后再试。", row[1] - now)
-            checked.append((bucket, seconds))
-        for bucket, seconds in checked:
-            _, created = RateLimit.objects.get_or_create(
-                bucket=bucket, defaults={"count": 1, "reset_at": now + seconds})
-            if not created:
+        stored = {bucket: (count, reset_at) for bucket, count, reset_at in
+                  RateLimit.objects.filter(bucket__in=[bucket for bucket, _, _ in buckets])
+                  .values_list("bucket", "count", "reset_at")}
+        for bucket, limit, _seconds in buckets:
+            row = stored.get(bucket)
+            if row and row[1] > now and row[0] >= limit:
+                raise APIError(429, "ratelimit", "尝试过于频繁，请稍后再试。",
+                               max(row[1] - now, 0))
+        for bucket, _limit, seconds in buckets:
+            expired = Case(When(reset_at__lte=now, then=Value(1)), default=F("count") + 1)
+            restart = Case(When(reset_at__lte=now, then=Value(now + seconds)),
+                           default=F("reset_at"))
+            updated = RateLimit.objects.filter(bucket=bucket).update(count=expired,
+                                                                    reset_at=restart)
+            if updated:
+                continue
+            try:
+                RateLimit.objects.create(bucket=bucket, count=1, reset_at=now + seconds)
+            except IntegrityError:
+                # Another worker created the row between the update and the insert.
                 RateLimit.objects.filter(bucket=bucket).update(count=F("count") + 1)
+        if next(_requests) % CLEANUP_EVERY == 0:
+            RateLimit.objects.filter(reset_at__lte=now).delete()
 
 
 def _chain(sid):
@@ -176,31 +196,74 @@ def _allowed(sid, viewer):
     return chain
 
 
+def _space_index(rows):
+    by_id = {row["id"]: row for row in rows}
+    by_key = {row["legacy_key"]: row["id"] for row in rows if row["legacy_key"]}
+    return by_id, by_key
+
+
+def _allowed_in(row_id, by_id, viewer):
+    """The in-memory form of _allowed(): owner first, then every ancestor public."""
+    seen, rows, sid = set(), [], row_id
+    while sid:
+        if sid in seen:
+            raise APIError(500, "space", "空间关系异常。")
+        seen.add(sid)
+        row = by_id.get(sid)
+        if row is None:
+            # A missing ancestor is exactly the legacy 404: never allowed.
+            return False
+        rows.append(row)
+        sid = row["parent_id"]
+    return rows[0]["owner_id"] == viewer or all(row["visibility"] == "public" for row in rows)
+
+
+def _filter_one(node, viewer, owned, indexes):
+    if node is None or (viewer is not None and node.get("ownerId") == viewer):
+        return node
+    result = {key: value for key, value in node.items() if key != "html"}
+    owner = owned.get(node["id"])
+    if owner is None:
+        return result
+    by_id, by_key = indexes.get(owner, ({}, {}))
+    root = by_key.get("__root__")
+    if root and not _allowed_in(root, by_id, viewer):
+        result["children"] = []
+        return result
+    filtered = []
+    for child in node.get("children", []):
+        entry = by_key.get(child["id"])
+        if entry and not _allowed_in(entry, by_id, viewer):
+            continue
+        filtered.append(child)
+    result["children"] = filtered
+    return result
+
+
+def filter_nodes(nodes, viewer):
+    """Filter a whole listing with two queries instead of a few per node.
+
+    The old filter_node() looked up the owner and one space row per child, so a
+    500-node anonymous page issued thousands of queries.  Owners and spaces are
+    now fetched once for the batch and the ancestry walk happens in memory.
+    """
+    if not nodes:
+        return []
+    ids = [node["id"] for node in nodes
+           if not (viewer is not None and node.get("ownerId") == viewer)]
+    owned = (dict(Node.objects.filter(node_id__in=ids).values_list("node_id", "user_id"))
+             if ids else {})
+    rows = {}
+    if owned:
+        for row in (Space.objects.filter(owner_id__in=set(owned.values()))
+                    .values("id", "owner_id", "parent_id", "visibility", "legacy_key")):
+            rows.setdefault(row["owner_id"], []).append(row)
+    indexes = {owner: _space_index(group) for owner, group in rows.items()}
+    return [_filter_one(node, viewer, owned, indexes) for node in nodes]
+
+
 def filter_node(node, viewer):
     """Public node endpoints must respect the privacy of migrated spaces."""
     if node is None or (viewer is not None and node.get("ownerId") == viewer):
         return node
-    result = {key: value for key, value in node.items() if key != "html"}
-    owner = Node.objects.filter(node_id=node["id"]).values_list("user_id", flat=True).first()
-    if owner is None:
-        return result
-    root = (Space.objects.filter(owner_id=owner, legacy_key="__root__")
-            .values_list("id", flat=True).first())
-    if root:
-        try:
-            _allowed(root, viewer)
-        except APIError:
-            result["children"] = []
-            return result
-    filtered = []
-    for child in node.get("children", []):
-        entry = (Space.objects.filter(owner_id=owner, legacy_key=child["id"])
-                 .values_list("id", flat=True).first())
-        if entry:
-            try:
-                _allowed(entry, viewer)
-            except APIError:
-                continue
-        filtered.append(child)
-    result["children"] = filtered
-    return result
+    return filter_nodes([node], viewer)[0]

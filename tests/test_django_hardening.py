@@ -121,13 +121,13 @@ class HardeningHTTPTests(test_accounts.AccountHTTPTests):
         self.register()
         self.assertEqual(self.save()[0], 200)
         seen = []
-        original = api_views.service.filter_node
+        original = api_views.service.filter_nodes
 
-        def spy(node, viewer):
+        def spy(nodes, viewer):
             seen.append(viewer)
-            return original(node, viewer)
+            return original(nodes, viewer)
 
-        with mock.patch.object(api_views.service, "filter_node", spy):
+        with mock.patch.object(api_views.service, "filter_nodes", spy):
             status, _headers, body = self.request("GET", "/api/nodes")
         self.assertEqual(status, 200)
         self.assertEqual(seen, [None])

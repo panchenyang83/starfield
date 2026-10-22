@@ -27,7 +27,11 @@ class Session(models.Model):
 
     class Meta:
         db_table = "sessions"
-        indexes = [models.Index(fields=["user"], name="sessions_user")]
+        indexes = [
+            models.Index(fields=["user"], name="sessions_user"),
+            # put_session() deletes expired rows on every login.
+            models.Index(fields=["expires_at"], name="sessions_expires"),
+        ]
 
 
 class Node(models.Model):
@@ -41,6 +45,10 @@ class Node(models.Model):
 
     class Meta:
         db_table = "nodes"
+        indexes = [
+            # list_nodes() reads the 500 newest summaries in this exact order.
+            models.Index(fields=["-updated_at", "node_id"], name="nodes_recent"),
+        ]
 
 
 class DeletedNode(models.Model):
@@ -59,6 +67,7 @@ class RateLimit(models.Model):
 
     class Meta:
         db_table = "rate_limits"
+        indexes = [models.Index(fields=["reset_at"], name="rate_limits_reset")]
 
 
 class Space(models.Model):
@@ -76,7 +85,11 @@ class Space(models.Model):
 
     class Meta:
         db_table = "spaces"
-        indexes = [models.Index(fields=["parent"], name="spaces_parent")]
+        indexes = [
+            models.Index(fields=["parent"], name="spaces_parent"),
+            # Deletion, quota checks and the node filter all list one owner's spaces.
+            models.Index(fields=["owner"], name="spaces_owner"),
+        ]
         constraints = [models.UniqueConstraint(fields=["owner", "legacy_key"], name="spaces_owner_legacy_key")]
 
 
@@ -90,6 +103,7 @@ class SpaceFile(models.Model):
 
     class Meta:
         db_table = "space_files"
+        indexes = [models.Index(fields=["owner"], name="space_files_owner")]
 
 
 class SpaceUpload(models.Model):
@@ -107,6 +121,12 @@ class SpaceUpload(models.Model):
 
     class Meta:
         db_table = "space_uploads"
+        indexes = [
+            # Quota sums per owner and stale-upload cleanup per timestamp.
+            models.Index(fields=["owner"], name="space_uploads_owner"),
+            models.Index(fields=["space"], name="space_uploads_space"),
+            models.Index(fields=["created_at"], name="space_uploads_created"),
+        ]
 
 
 class FileGC(models.Model):

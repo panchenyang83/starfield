@@ -13,6 +13,7 @@
 | 3 | `feature/django-spaces-files` | 空间、上传、文件、删除、静态预览迁移；systemd 切换 | 已提交 PR |
 | 4 | `feature/django-tools` | 并发闸门、读超时、慢请求防护；`/tools` 运维面板；旧库结构校验 | 已提交 PR |
 | 4b | `feature/django-tools` | 传输层对齐（HTTP/1.1、`Content-Length`、拒重复头）、`0002` 索引迁移、SECRET_KEY 托管、一键切换脚本 | 已提交 PR |
+| 4c | `feature/django-db-tuning` | `0003` 性能索引、SQLite PRAGMA 调优、星图列表批量化（N+1 → 2 次查询）、限流 upsert、`optimize_database` 维护命令 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -36,10 +37,12 @@ api/files.py                     分片上传、磁盘配额、文件读取
 api/deletion.py                  删除预览与级联删除
 api/views.py                     路由与响应，含静态预览、并发闸门与超时
 api/migrations/0002_space_indexes.py  --fake-initial 跳过的索引，改用幂等迁移补齐
+api/migrations/0003_performance_indexes.py 热点查询索引（接管后真实执行）
 api/tools.py                     只读运维面板（HTMX + Alpine）
 api/tool_urls.py                 面板路由
 api/tool_assets/                 仓库自带的 htmx.min.js / alpine.min.js
 api/management/commands/verify_legacy_schema.py  接管前的旧库结构校验
+api/management/commands/optimize_database.py    维护：WAL 检查点、Planner 统计、可选 VACUUM
 templates/tools/                 面板模板（服务端渲染，无前端构建）
 deploy/starfield-django.service  新的 systemd 单元（端口与旧单元相同）
 deploy/switch_to_django.sh       从旧单元切到新单元（带备份与自动回滚）
@@ -130,6 +133,44 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
 `404 {"error":"没有找到这个页面。","code":"not_found"}`，与旧实现的 secure 模式一致；
 只有在 `--dev` 下 `starfield/serve.py` 才会从 `dist/` 提供静态预览，并且仍然拒绝
 `..`、`.` 段与目录外路径。
+
+## 性能与维护（阶段 4c）
+
+阶段 1 只复刻了旧库的 3 个索引（`sessions_user`、`spaces_parent`、`spaces` 上
+`(owner_id, legacy_key)` 的唯一约束）。线上数据的增长把旧实现的几处热点暴露出来，
+`0003_performance_indexes` 与下面的调优把它们补上：
+
+- **热点索引**：`nodes_recent` (`-updated_at`, `node_id`) 供 `GET /api/nodes` 的
+  排序与 500 条上限；`sessions_expires` 供会话淘汰；`rate_limits_reset` 供限流清理；
+  `space_files_owner` / `space_uploads_owner` / `space_uploads_space` /
+  `space_uploads_created` 供文件删除与上传续传。`0003` 在 `--fake-initial` 路径下
+  **不会被跳过**，所以接管既有库时它们会被真实创建。
+- **SQLite PRAGMA**（`starfield/settings.py`，每条连接建立时执行）：
+  `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、
+  `cache_size=-32000`（约 32 MB）、`temp_store=MEMORY`、
+  `mmap_size=268435456`（256 MB）、`wal_autocheckpoint=2000`。
+  其中 `synchronous` 是持久性与吞吐的取舍：`NORMAL` 崩溃或断电可能丢掉最后若干个
+  已提交事务，但不会损坏数据库；要回到旧实现那种逐事务 fsync，启动前设
+  `STARFIELD_SQLITE_SYNCHRONOUS=FULL`（也接受 `OFF` / `EXTRA`）。
+- **星图列表批量化**：列表的可见性过滤原本会按每条星图的 owner 与空间链逐条查库，
+  500 条列表是上千次查询；现在 `api/service.py` 的 `filter_nodes()` 只用两次查询
+  （星图→owner 映射、涉及到的全部空间行），链的判断在内存里走，单个星图
+  （`GET /api/nodes/<id>`）复用同一实现，语义不变。
+- **限流 upsert**：`apply_rate_limit()` 每个 bucket 一次 `UPDATE ... CASE` 完成
+  「过期则重置、否则 +1」，过期行清理从每请求一次降为每 128 次请求一次。
+
+维护命令（都可安全重复执行）：
+
+    .venv/bin/python manage.py optimize_database           # PRAGMA optimize + WAL checkpoint
+    .venv/bin/python manage.py optimize_database --vacuum  # 追加 VACUUM（会短暂占写锁）
+
+建议用 systemd timer 每周跑一次 `optimize_database`；`--vacuum` 只在磁盘紧张时手动跑，
+它需要与线上等量的空闲空间。
+
+`verify_legacy_schema` 的判定也随之分级：**旧实现的基础索引**（`sessions_user`、
+`spaces_parent`、`(owner_id, legacy_key)` 唯一约束）缺失会让命令失败（阻断
+`--fake-initial`）；其余性能索引缺失只作为警告列出，因为 `0002` / `0003` 会在接管时
+把它们建回来。
 
 ## 已知差异（与旧 `backend/` 相比）
 
@@ -236,7 +277,10 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
   503 storage、公开列表不传 viewer、`Content-Length` 只收 ASCII 数字、读超时 408。
   契约套件本身也覆盖了静态预览的头部/长度、尾斜杠 404 与删除墓碑的 revision 不回退。
 - `tests/test_tools.py`：面板默认 404、模板渲染、打码、搜索过滤、静态脚本白名单。
-- `tests/test_verify_schema.py`：校验命令接受健康旧库，并对丢索引、丢列的库报错。
+- `tests/test_verify_schema.py`：校验命令接受健康旧库，并对丢索引、丢列的库报错；
+  性能索引缺失只给警告。
+- `tests/test_db_tuning.py`：`0003` 的 8 个索引与 7 条 PRAGMA 生效、星图列表只发 2 次
+  查询且私有 root 隐藏 children、限流 upsert 与过期重置、维护命令、校验命令的分级警告。
 - `tests/test_secret_key.py`：SECRET_KEY 的取值顺序（环境变量 → 指定文件 → `var/`
   下生成 0600 文件）、只读目录退回进程内随机值、源码里不再有公开默认常量。
 - `tests/test_deploy_unit.py`：systemd 单元与 `deploy/switch_to_django.sh` 的静态断言
@@ -248,5 +292,6 @@ CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的
 检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、部署单元与
 切换脚本断言、`starfield/serve.py` 的真实启动探针（含 `Server` 头与尾斜杠 404），
 最后接管既有库：造一个旧实现的库，先 `verify_legacy_schema` 再 `--fake-initial`，
-断言数据保留、`django_migrations` 正好是 `0001_initial` 与 `0002_space_indexes`、
-以及 `spaces` 上有 `spaces_parent` 与 `(owner_id, legacy_key)` 唯一索引。
+断言数据保留、`django_migrations` 正好是 `0001_initial` / `0002_space_indexes` /
+`0003_performance_indexes`、`spaces` 上有 `spaces_parent`、`spaces_owner` 与
+`(owner_id, legacy_key)` 唯一索引，以及 7 个热点索引都已建好。
