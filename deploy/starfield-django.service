@@ -1,0 +1,34 @@
+[Unit]
+Description=Starfield Django API
+After=network.target
+
+[Service]
+Type=simple
+User=starfield
+Group=starfield
+WorkingDirectory=/opt/starfield/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3
+# --fake-initial adopts a database left behind by backend/server.py; on a
+# pristine file it simply creates the schema, and afterwards it is a no-op.
+ExecStartPre=/opt/starfield/venv/bin/python /opt/starfield/current/manage.py migrate --fake-initial --noinput
+ExecStart=/opt/starfield/venv/bin/python /opt/starfield/current/starfield/serve.py --host 127.0.0.1 --port 8091 --origin https://star.wmmath.xin
+StateDirectory=starfield
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/starfield
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+TasksMax=64
+LimitNOFILE=1024
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

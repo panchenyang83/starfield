@@ -5,14 +5,24 @@ then body parsing, then revision/validation, then the store.  tests/test_account
 runs unchanged against this module to prove the contract still holds.
 """
 import contextlib
+import mimetypes
 import re
 import sys
 import sqlite3
 import threading
 
+from pathlib import Path
+from urllib.parse import quote
+
+from django.conf import settings
+from django.http import FileResponse, HttpResponse
+
+from . import deletion as deletion_service
+from . import files as file_service
 from . import service
-from .http import (AUTH_BODY, MAX_BODY, bearer, error_response, json_response,
-                   limit, read_body, session_body, session_cookie)
+from . import spaces as spaces_service
+from .http import (AUTH_BODY, MAX_BODY, SITE, bearer, error_response, json_response,
+                   limit, read_body, require_session, session_body, session_cookie)
 from .security import APIError, hash_password, password, username, verify_password
 from .validation import NODE_ID, validate_node
 
@@ -26,6 +36,28 @@ AUTH_SLOTS = threading.BoundedSemaphore(2)
 
 BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
 MAX_REVISION = 2**53 - 1
+
+# Spaces, uploads and files share one dispatch table because their identifiers
+# are opaque and their routes are positional; the legacy router did the same.
+SID = re.compile(r"s-[a-f0-9]{32}\Z")
+FID = re.compile(r"f-[a-f0-9]{32}\Z")
+SPACE_PREFIXES = ("spaces/", "uploads/", "files/")
+SPACES_BODY = 1024 * 1024
+UPLOAD_LENGTH = re.compile(r"\d{1,8}\Z")
+UPLOAD_OFFSET = re.compile(r"\d{1,10}\Z")
+CSP = ("sandbox; default-src 'none'; img-src https: data:; "
+       "style-src 'unsafe-inline' https:; font-src https: data:; media-src https: data:")
+DIST = Path(settings.BASE_DIR) / "dist"
+_FILES = {}
+
+
+def files_service():
+    """One Files per database directory; the root moves when tests switch DBs."""
+    root = file_service.database_files_root()
+    found = _FILES.get(str(root))
+    if found is None:
+        found = _FILES[str(root)] = file_service.Files(root)
+    return found
 
 
 @contextlib.contextmanager
@@ -129,6 +161,108 @@ WRITES = {("POST", "auth/register"): register, ("POST", "auth/login"): login,
           ("PUT", "me/node"): save_node}
 
 
+def file_download(target, record):
+    """Stream a committed upload with the isolation headers the contract needs."""
+    response = FileResponse(target.open("rb"), content_type=record["mime"])
+    response["Content-Length"] = str(record["size"])
+    response["Cache-Control"] = "no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Referrer-Policy"] = "no-referrer"
+    response["Content-Disposition"] = "inline; filename*=UTF-8''" + quote(record["filename"])
+    response["Content-Security-Policy"] = CSP
+    return response
+
+
+def chunk_request(request):
+    """Validate a raw upload slice before any byte is appended to the file."""
+    if request.META.get("HTTP_ORIGIN") != SITE.origin:
+        raise APIError(403, "origin", "请求来源无效。")
+    token, user = require_session(request)
+    if request.META.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+        raise APIError(403, "origin", "请求来源无效。")
+    if request.META.get("CONTENT_TYPE") != "application/octet-stream":
+        raise APIError(415, "space", "分片格式无效。")
+    length = request.META.get("CONTENT_LENGTH") or ""
+    offset = request.META.get("HTTP_X_UPLOAD_OFFSET") or ""
+    if (not UPLOAD_LENGTH.fullmatch(length) or not UPLOAD_OFFSET.fullmatch(offset)
+            or request.META.get("HTTP_TRANSFER_ENCODING")):
+        raise APIError(400, "space", "上传长度无效。")
+    return token, user, int(offset), int(length)
+
+
+def spaces_dispatch(request, target):
+    """Spaces, uploads and files, in the same precedence as the legacy router."""
+    parts = [part for part in target.split("/") if part]
+    method = request.method
+    files = files_service()
+    if method == "GET":
+        viewer = _viewer(request)
+        if len(parts) == 3 and parts[:2] == ["spaces", "root"]:
+            return json_response(200, {"space": spaces_service.root(parts[2], viewer)})
+        if len(parts) == 2 and parts[0] == "spaces" and SID.fullmatch(parts[1]):
+            return json_response(200, {"space": spaces_service.view(parts[1], viewer)})
+        if (len(parts) == 3 and parts[0] == "spaces" and SID.fullmatch(parts[1])
+                and parts[2] == "delete-preview"):
+            if viewer is None:
+                raise APIError(401, "session", "请先登录。")
+            return json_response(200, deletion_service.NodeDeletion(files).preview(viewer, parts[1]))
+        if len(parts) == 2 and parts[0] == "uploads" and FID.fullmatch(parts[1]):
+            if viewer is None:
+                raise APIError(401, "session", "请先登录。")
+            return json_response(200, {"upload": files.status(viewer, parts[1])})
+        if len(parts) == 2 and parts[0] == "files" and FID.fullmatch(parts[1]):
+            target_path, record = files.read(parts[1], viewer)
+            return file_download(target_path, record)
+        raise APIError(404, "not_found", "空间地址无效。")
+    if method == "PUT" and len(parts) == 2 and parts[0] == "uploads" and FID.fullmatch(parts[1]):
+        _token, user, offset, length = chunk_request(request)
+        return json_response(200, {"upload": files.chunk(user["id"], parts[1], offset,
+                                                         request, length)})
+    if method not in ("POST", "PUT", "DELETE"):
+        raise APIError(405, "space", "不支持此操作。")
+    data, _authorized = read_body(request, SPACES_BODY, authorize=True)
+    token, user = _authorized
+    owner = user["id"]
+    limit(request, "save", owner)
+    if (len(parts) == 3 and parts[0] == "spaces" and SID.fullmatch(parts[1])
+            and parts[2] == "children" and method == "POST"):
+        return json_response(201, {"space": spaces_service.create(owner, parts[1], data)})
+    if len(parts) == 2 and parts[0] == "spaces" and SID.fullmatch(parts[1]) and method == "PUT":
+        return json_response(200, {"space": spaces_service.update(owner, parts[1], data)})
+    if (len(parts) == 3 and parts[0] == "spaces" and SID.fullmatch(parts[1])
+            and parts[2] == "uploads" and method == "POST"):
+        return json_response(201, {"upload": files.start(owner, parts[1], data)})
+    if (len(parts) == 3 and parts[0] == "uploads" and FID.fullmatch(parts[1])
+            and parts[2] == "complete" and method == "POST"):
+        return json_response(200, files.complete(owner, parts[1]))
+    if len(parts) == 2 and parts[0] == "uploads" and FID.fullmatch(parts[1]) and method == "DELETE":
+        files.cancel(owner, parts[1])
+        return json_response(200, {"ok": True})
+    if len(parts) == 2 and parts[0] == "spaces" and SID.fullmatch(parts[1]) and method == "DELETE":
+        return json_response(200, deletion_service.NodeDeletion(files).delete(
+            owner, parts[1], data.get("deleteToken")))
+    raise APIError(404, "not_found", "空间地址无效。")
+
+
+def serve_static(request, path):
+    """The --dev static preview; production serves dist from Nginx."""
+    if SITE.secure or request.method not in ("GET", "HEAD"):
+        raise APIError(404, "not_found", "没有找到这个页面。")
+    if any(part in ("..", ".") for part in path.split("/")):
+        raise APIError(404, "not_found", "没有找到这个页面。")
+    target = (DIST / (path.strip("/") or "index.html")).resolve()
+    if not target.is_relative_to(DIST.resolve()) or not target.is_file():
+        raise APIError(404, "not_found", "没有找到这个页面。")
+    content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    if target.suffix == ".js":
+        content_type = "text/javascript"
+    if request.method == "HEAD":
+        response = HttpResponse(content_type=content_type)
+        response["Content-Length"] = str(target.stat().st_size)
+        return response
+    return FileResponse(target.open("rb"), content_type=content_type)
+
+
 def route_path(path):
     """Reject ambiguous request targets before routing."""
     if "\x00" in path or "\\" in path or BAD_PERCENT.search(path):
@@ -140,6 +274,8 @@ def api(request, path=""):
     """Single dispatch point so every failure keeps the legacy JSON envelope."""
     try:
         target = route_path(path)
+        if target.startswith(SPACE_PREFIXES):
+            return spaces_dispatch(request, target)
         if request.method == "GET":
             if target == "health":
                 return health(request)
@@ -162,6 +298,12 @@ def api(request, path=""):
         print("Starfield internal request error.", file=sys.stderr)
         return json_response(500, {"error": "服务暂时出错，请稍后再试。", "code": "internal"})
 
+
 def fallback(request, path=""):
-    """Non-API targets: JSON, exactly like the legacy service."""
-    return error_response(APIError(404, "not_found", "没有找到这个页面。"))
+    """Non-API targets: the dev static preview, otherwise the legacy JSON 404."""
+    try:
+        route_path(path)
+        return serve_static(request, path)
+    except APIError as error:
+        return error_response(error)
+

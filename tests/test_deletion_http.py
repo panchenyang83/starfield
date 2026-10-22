@@ -3,8 +3,10 @@ import test_accounts
 
 
 class DeletionHTTPTests(unittest.TestCase):
+    FIXTURE=test_accounts.AccountHTTPTests
+
     def test_last_legacy_leaf_can_be_deleted_then_main_node_edited(self):
-        h=test_accounts.AccountHTTPTests();h.setUp()
+        h=self.FIXTURE();h.setUp()
         try:
             h.register();_,_,saved=h.save()
             _,_,root=h.request('GET','/api/spaces/root/'+saved['node']['id'])
@@ -20,7 +22,7 @@ class DeletionHTTPTests(unittest.TestCase):
         finally:h.tearDown()
 
     def test_owner_csrf_preview_root_deletion_and_stale_recreate(self):
-        h=test_accounts.AccountHTTPTests();h.setUp()
+        h=self.FIXTURE();h.setUp()
         try:
             h.register();_,_,saved=h.save();old=saved['node']
             _,_,result=h.request('GET','/api/spaces/root/'+old['id']);sid=result['space']['id']

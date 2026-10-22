@@ -4,8 +4,10 @@ from test_accounts import AccountHTTPTests
 
 
 class SpaceHTTPTests(unittest.TestCase):
+    FIXTURE=AccountHTTPTests
+
     def test_pdf_upload_and_authorized_binary_response(self):
-        h=AccountHTTPTests();h.setUp()
+        h=self.FIXTURE();h.setUp()
         try:
             h.register();_,_,saved=h.save()
             _,_,result=h.request('GET','/api/spaces/root/'+saved['node']['id'])
@@ -30,7 +32,7 @@ class SpaceHTTPTests(unittest.TestCase):
         finally:h.tearDown()
 
     def test_nested_permissions_and_streamed_note_upload(self):
-        h=AccountHTTPTests()
+        h=self.FIXTURE()
         h.setUp()
         try:
             h.register();status,headers,saved=h.save()

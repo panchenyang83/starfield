@@ -38,8 +38,21 @@ jobs:
           python manage.py makemigrations --check --dry-run
       - name: Django tests
         run: python -m unittest tests.test_django_scaffold -v
-      - name: Account contracts against Django
+      - name: API contracts against Django (accounts, spaces, files, deletion)
         run: python -m unittest tests.test_accounts_django -v
+      - name: Production runner smoke test
+        env:
+          STARFIELD_DATABASE: ${{ github.workspace }}/var/serve-smoke.sqlite3
+        run: |
+          python starfield/serve.py --dev --migrate --port 8099 &
+          runner=$!
+          for _ in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:8099/api/health > /dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:8099/api/health | grep -q '"ok":true'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8099/nope)" = 404
+          kill "$runner"
       - name: Adopt an existing database
         run: |
           python -c "from tests.legacy_database import create; create('legacy.sqlite3')"

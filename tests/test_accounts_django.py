@@ -19,6 +19,9 @@ except ImportError:  # pragma: no cover - the legacy CI job runs without Django
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+# The sibling contract modules import each other by bare module name, exactly
+# as `unittest discover -s tests` arranges for the legacy job.
+sys.path.insert(0, str(ROOT / "tests"))
 
 _workdir = pathlib.Path(tempfile.mkdtemp(dir=ROOT / "tests", prefix=".django-accounts-"))
 atexit.register(lambda: shutil.rmtree(_workdir, ignore_errors=True))
@@ -28,7 +31,7 @@ os.environ["STARFIELD_DATABASE"] = str(_workdir / "django.sqlite3")
 django.setup()
 
 from starfield import testing  # noqa: E402
-from tests import test_accounts  # noqa: E402
+from tests import test_accounts, test_deletion_http, test_space_http  # noqa: E402
 
 
 class DjangoAccountHTTPTests(test_accounts.AccountHTTPTests):
@@ -53,8 +56,17 @@ class DjangoAccountHTTPTests(test_accounts.AccountHTTPTests):
             # exits; the temporary directory is disposable either way.
             pass
 
-    def test_dev_static_mode_blocks_private_files_and_traversal(self):
-        self.skipTest("Distribution files are served by Django in the spaces/files change")
+
+class DjangoSpaceHTTPTests(test_space_http.SpaceHTTPTests):
+    """Spaces, streamed uploads and authorized binary downloads through Django."""
+
+    FIXTURE = DjangoAccountHTTPTests
+
+
+class DjangoDeletionHTTPTests(test_deletion_http.DeletionHTTPTests):
+    """Preview, confirm and file collection for subtree deletion through Django."""
+
+    FIXTURE = DjangoAccountHTTPTests
 
 
 if __name__ == "__main__":
