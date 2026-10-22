@@ -1,3 +1,5 @@
+import contextlib
+import sqlite3
 import unittest
 import test_accounts
 
@@ -19,6 +21,27 @@ class DeletionHTTPTests(unittest.TestCase):
             self.assertEqual(status,200,saved);self.assertEqual(saved['node']['children'],[])
             _,_,root=h.request('GET','/api/spaces/root/'+node['id'])
             self.assertEqual(root['space']['children'],[])
+        finally:h.tearDown()
+
+    def test_root_deletion_never_lowers_the_tombstone_revision(self):
+        h=self.FIXTURE();h.setUp()
+        try:
+            h.register();_,_,saved=h.save();node=saved['node']
+            _,_,result=h.request('GET','/api/spaces/root/'+node['id']);sid=result['space']['id']
+            _,_,preview=h.request('GET','/api/spaces/'+sid+'/delete-preview')
+            higher=node['revision']+100
+            with contextlib.closing(sqlite3.connect(h.database)) as db:
+                db.execute("INSERT INTO deleted_nodes(user_id,revision) VALUES(?,?) "
+                           "ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision",
+                           (node['id'],higher))
+                db.commit()
+            status,_,_=h.request('DELETE','/api/spaces/'+sid,{'deleteToken':preview['token']})
+            self.assertEqual(status,200)
+            with contextlib.closing(sqlite3.connect(h.database)) as db:
+                stored=db.execute("SELECT revision FROM deleted_nodes WHERE user_id=?",
+                                  (node['id'],)).fetchone()[0]
+            # Legacy: ON CONFLICT DO UPDATE SET revision=max(revision, excluded).
+            self.assertGreaterEqual(stored,higher)
         finally:h.tearDown()
 
     def test_owner_csrf_preview_root_deletion_and_stale_recreate(self):

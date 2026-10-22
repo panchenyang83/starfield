@@ -46,6 +46,8 @@ jobs:
         run: python -m unittest tests.test_tools -v
       - name: Schema verification command
         run: python -m unittest tests.test_verify_schema -v
+      - name: Deployment unit
+        run: python -m unittest tests.test_deploy_unit -v
       - name: Production runner smoke test
         env:
           STARFIELD_DATABASE: ${{ github.workspace }}/var/serve-smoke.sqlite3
@@ -57,7 +59,9 @@ jobs:
             sleep 0.2
           done
           curl -fsS http://127.0.0.1:8099/api/health | grep -q '"ok":true'
+          curl -sI http://127.0.0.1:8099/api/health | grep -qi '^Server: StarfieldAPI'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8099/nope)" = 404
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8099/api/health/)" = 404
           kill "$runner"
       - name: Adopt an existing database
         run: |

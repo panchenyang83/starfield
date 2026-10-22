@@ -11,7 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
-from django.db import connection, transaction
+from django.db import DatabaseError, connection, transaction
 from django.db.models import F, Sum
 
 from . import spaces as spaces_service
@@ -232,7 +232,9 @@ class Files:
                 try:
                     spaces_service.allowed(reference, viewer)
                     break
-                except APIError:
+                except (APIError, DatabaseError):
+                    # Legacy caught every exception here: an unreadable or
+                    # damaged reference space must not turn a 404 into a 500.
                     continue
             else:
                 fail(404, "文件不存在或不可访问。", "not_found")

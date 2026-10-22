@@ -99,9 +99,14 @@ class NodeDeletion:
             node = json.loads(entry["data"]) if entry else None
             if root:
                 if entry:
+                    # Legacy: ON CONFLICT DO UPDATE SET revision=max(revision,
+                    # excluded.revision).  A tombstone must never move back, or
+                    # the root sid (derived from the generation) would repeat.
+                    stored = (DeletedNode.objects.filter(user_id=owner)
+                              .values_list("revision", flat=True).first())
                     DeletedNode.objects.update_or_create(
                         user_id=owner,
-                        defaults={"revision": max(entry["revision"], 0)})
+                        defaults={"revision": max(entry["revision"], stored or 0)})
                 Node.objects.filter(user_id=owner).delete()
                 node = None
             elif entry:

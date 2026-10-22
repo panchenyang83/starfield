@@ -1,6 +1,10 @@
 [Unit]
 Description=Starfield Django API
 After=network.target
+# A crash loop that cannot start (bad schema, wrong venv) should stop here and
+# stay stopped instead of restarting forever.
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=simple
@@ -12,7 +16,12 @@ Environment=PYTHONUNBUFFERED=1
 Environment=STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3
 # --fake-initial adopts a database left behind by backend/server.py; on a
 # pristine file it simply creates the schema, and afterwards it is a no-op.
+# verify_legacy_schema runs second on purpose: it needs the nine tables to
+# exist, and it then refuses to start when the adopted schema drifted from
+# api/models.py (Django's fake-initial alone only checks table names).
+ExecStartPre=/usr/bin/test -x /opt/starfield/venv/bin/python
 ExecStartPre=/opt/starfield/venv/bin/python /opt/starfield/current/manage.py migrate --fake-initial --noinput
+ExecStartPre=/opt/starfield/venv/bin/python /opt/starfield/current/manage.py verify_legacy_schema
 ExecStart=/opt/starfield/venv/bin/python /opt/starfield/current/starfield/serve.py --host 127.0.0.1 --port 8091 --origin https://star.wmmath.xin
 StateDirectory=starfield
 StateDirectoryMode=0750

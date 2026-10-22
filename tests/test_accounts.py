@@ -58,15 +58,24 @@ class AccountHTTPTests(unittest.TestCase):
             sent["X-CSRF-Token"] = self.csrf
         sent.update(headers or {})
         body = raw if raw is not None else (json.dumps(data, ensure_ascii=False).encode() if data is not None else None)
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=15)
-        try:
-            conn.request(method, path, body=body, headers=sent)
-            response = conn.getresponse()
-            content = response.read()
-            result = json.loads(content) if content else None
-            return response.status, dict(response.getheaders()), result
-        finally:
-            conn.close()
+        for attempt in (0, 1):
+            conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=15)
+            try:
+                conn.request(method, path, body=body, headers=sent)
+                response = conn.getresponse()
+                content = response.read()
+                result = json.loads(content) if content else None
+                return response.status, dict(response.getheaders()), result
+            except (ConnectionAbortedError, ConnectionResetError):
+                # Windows sends a TCP reset when the server closes a socket that
+                # still holds unread request bytes, which the legacy service does
+                # on early 4xx answers (it answered before reading the body).  A
+                # response was produced without consuming the body, so no state
+                # changed and one retry is safe; a real failure repeats.
+                if attempt:
+                    raise
+            finally:
+                conn.close()
 
     def register(self, username="tester_1", password="correct horse battery"):
         status, headers, body = self.request("POST", "/api/auth/register", {"username": username, "password": password})
@@ -296,11 +305,35 @@ class AccountHTTPTests(unittest.TestCase):
         conn.request("GET", "/")
         response = conn.getresponse()
         self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+        self.assertEqual(response.getheader("X-Content-Type-Options"), "nosniff")
         self.assertIn(b"<!doctype html>", response.read().lower())
+        conn.close()
+        # A static asset keeps the legacy preview headers: a real content type, a
+        # length that matches the body, and no Content-Disposition.
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        conn.request("GET", "/app.js")
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "text/javascript")
+        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+        self.assertEqual(response.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertIsNone(response.getheader("Content-Disposition"))
+        length = int(response.getheader("Content-Length"))
+        self.assertGreater(length, 1000)
+        self.assertEqual(len(response.read()), length)
         conn.close()
         for path in ["/backend/server.py", "/../backend/server.py", "/%2e%2e/backend/server.py", "/%zz", "/%00", "/api/nodes/%zz"]:
             status, _, _ = self.request("GET", path)
             self.assertIn(status, [400, 404])
+
+    def test_trailing_slash_is_not_a_route(self):
+        # The legacy router compared the decoded path verbatim, so these were
+        # 404s rather than aliases; the Django router must stay equally strict.
+        for path in ["/api/health/", "/api/session/", "/api/nodes/"]:
+            status, _, body = self.request("GET", path)
+            self.assertEqual(status, 404, path)
+            self.assertEqual(body["code"], "not_found", path)
 
 
 if __name__ == "__main__":

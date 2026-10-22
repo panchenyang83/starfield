@@ -173,8 +173,13 @@ WRITES = {("POST", "auth/register"): register, ("POST", "auth/login"): login,
 
 def file_download(target, record):
     """Stream a committed upload with the isolation headers the contract needs."""
+    actual = target.stat().st_size
+    if actual != record["size"]:
+        # The row is authoritative for the browser's progress: advertising a
+        # size the file does not have makes the client hang on a short read.
+        raise APIError(404, "not_found", "文件尚未恢复，请联系站点维护者。")
     response = FileResponse(target.open("rb"), content_type=record["mime"])
-    response["Content-Length"] = str(record["size"])
+    response["Content-Length"] = str(actual)
     response["Cache-Control"] = "no-store"
     response["X-Content-Type-Options"] = "nosniff"
     response["Referrer-Policy"] = "no-referrer"
@@ -260,24 +265,31 @@ def serve_static(request, path):
         raise APIError(404, "not_found", "没有找到这个页面。")
     if any(part in ("..", ".") for part in path.split("/")):
         raise APIError(404, "not_found", "没有找到这个页面。")
-    target = (DIST / (path.strip("/") or "index.html")).resolve()
+    # lstrip, not strip: the legacy preview only dropped leading slashes, so a
+    # trailing one stayed part of the target (pathlib still normalises it).
+    target = (DIST / (path.lstrip("/") or "index.html")).resolve()
     if not target.is_relative_to(DIST.resolve()) or not target.is_file():
         raise APIError(404, "not_found", "没有找到这个页面。")
-    content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
     if target.suffix == ".js":
         content_type = "text/javascript"
     if request.method == "HEAD":
         response = HttpResponse(content_type=content_type)
         response["Content-Length"] = str(target.stat().st_size)
         return response
-    return FileResponse(target.open("rb"), content_type=content_type)
+    response = FileResponse(target.open("rb"), content_type=content_type)
+    if "Content-Disposition" in response:
+        del response["Content-Disposition"]
+    return response
 
 
 def route_path(path):
     """Reject ambiguous request targets before routing."""
     if "\x00" in path or "\\" in path or BAD_PERCENT.search(path):
         raise APIError(400, "invalid_path", "请求地址无效。")
-    return path.strip("/")
+    # The legacy router compared the decoded path verbatim, so /api/health/
+    # was a 404 rather than an alias.  Keep the same strictness here.
+    return path
 
 
 def heavy(method, target):
@@ -285,6 +297,26 @@ def heavy(method, target):
     return (method == "PUT" or target in ("session", "auth/login", "auth/password")
             or target.startswith(("spaces/", "uploads/"))
             or (method == "GET" and target.startswith("nodes/")))
+
+
+def drain_request(request):
+    """Discard an unread request body before an early error answer.
+
+    Closing a socket that still holds request bytes makes Windows send a TCP
+    reset, and the client then reports ConnectionAbortedError instead of the
+    405/400/403 the service actually sent.  Bounded so a slow or huge body is
+    never drained here.
+    """
+    try:
+        length = int(request.META.get("CONTENT_LENGTH") or 0)
+    except (TypeError, ValueError):
+        return
+    if length <= 0 or length > 65536:
+        return
+    try:
+        request.read(length)
+    except Exception:  # noqa: BLE001 - draining must never mask the real error
+        pass
 
 
 def api(request, path=""):
@@ -313,6 +345,7 @@ def api(request, path=""):
             raise APIError(405, "method", "不支持这个操作。")
         return handler(request)
     except APIError as error:
+        drain_request(request)
         return error_response(error)
     except (sqlite3.Error, DjangoDatabaseError):
         # Django wraps sqlite3 failures in django.db.utils.OperationalError,
@@ -332,6 +365,7 @@ def fallback(request, path=""):
         route_path(path)
         return serve_static(request, path)
     except APIError as error:
+        drain_request(request)
         return error_response(error)
     except (sqlite3.Error, DjangoDatabaseError):
         return json_response(503, {"error": "数据服务暂时不可用，请稍后再试。", "code": "storage"})

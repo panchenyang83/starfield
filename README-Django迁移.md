@@ -52,8 +52,9 @@ backend/                         旧实现，阶段 3 之后仍可用于回滚
 
     .venv/bin/python starfield/serve.py --database var/dev.sqlite3 --dev --migrate --port 8092
 
-`--dev` 使用不安全的 Cookie 名并允许由 Django 提供 `dist/` 静态预览；不带 `--dev`
-时只接受精确的 HTTPS Origin，静态文件仍然由 Nginx 提供。
+`--dev` 同时决定三件事：Cookie 不加 `Secure`、默认 Origin 用回环 HTTP、由 Django
+提供 `dist/` 静态预览；它不改 `DEBUG`，也不放宽 Origin 校验之外的任何检查。
+不带 `--dev` 时只接受精确的 HTTPS Origin，静态文件仍然由 Nginx 提供。
 
 数据库路径由 `STARFIELD_DATABASE` 指定，默认 `var/starfield.sqlite3`。
 
@@ -104,11 +105,27 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
 只有在 `--dev` 下 `starfield/serve.py` 才会从 `dist/` 提供静态预览，并且仍然拒绝
 `..`、`.` 段与目录外路径。
 
+## 已知差异（与旧 `backend/` 相比）
+
+业务契约逐条对齐（状态码、中文文案、Cookie 属性、CSRF、分片协议、删除语义），
+剩余差异都在传输层，前端与契约测试不受影响：
+
+- 响应是 `HTTP/1.0`（wsgiref），旧实现是 `HTTP/1.1` + `Connection: close`。
+- JSON 响应没有 `Content-Length`，由关闭连接结束（静态文件与下载仍有长度）。
+- `Server` 头为 `StarfieldAPI`：wsgiref 的该头来自
+  `ServerHandler.server_software`，`starfield/server.py` 换了子类，不再显示
+  `WSGIServer/0.2 CPython/...`。
+- 重复的 `Origin` / `Content-Type` / `Content-Length`：旧实现用 `get_all()` 判定
+  多值并回 400/403/415，Django 只看到 environ 里的单值，会静默接受（Nginx 也会先合并）。
+- 静态预览不再带 `Content-Disposition`（旧实现本来也不发）。
+- `deploy/install.sh` 仍安装旧单元 `starfield-api.service`、仍用 8091 端口；
+  切换到 `starfield-django.service` 必须按“部署切换”人工执行，两个单元不能同时启动。
+
 ## 并发与超时
 
 旧实现有两道进程内的闸门，Django 侧按同一语义实现（单进程对应一个 systemd 单元）：
 
-- **工作线程闸门** `starfield/testing.py` 的 `ThreadingWSGIServer.worker_slots`：
+- **工作线程闸门** `starfield/server.py` 的 `ThreadingWSGIServer.worker_slots`：
   最多 4 个请求同时在处理，第 5 个直接收到
   `503 {"error":"服务繁忙，请稍后再试。","code":"overloaded"}` 与 `Retry-After: 3`，
   而不是无限拉起线程。拒绝时会先把客户端已发出的字节读掉再关闭连接，否则
@@ -188,8 +205,8 @@ Python 3.10+ 与 `pip install -r requirements.txt`；除此之外没有新增依
   `tests/test_space_http.py`、`tests/test_deletion_http.py` 的全部契约用例，只把
   服务器工厂换成 `starfield/testing.py`（wsgiref 承载 Django WSGI，真 HTTP）。
 - `tests/test_django_hardening.py`：并发闸门（503 overloaded / 503 busy）、DB 错误翻译成
-  503 storage、公开列表不传 viewer、
-  `Content-Length` 只收 ASCII 数字、读超时 408。
+  503 storage、公开列表不传 viewer、`Content-Length` 只收 ASCII 数字、读超时 408。
+  契约套件本身也覆盖了静态预览的头部/长度、尾斜杠 404 与删除墓碑的 revision 不回退。
 - `tests/test_tools.py`：面板默认 404、模板渲染、打码、搜索过滤、静态脚本白名单。
 - `tests/test_verify_schema.py`：校验命令接受健康旧库，并对丢索引、丢列的库报错。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。

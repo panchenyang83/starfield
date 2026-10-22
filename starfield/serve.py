@@ -17,7 +17,6 @@ import pathlib
 import signal
 import sys
 from urllib.parse import urlsplit
-from wsgiref.simple_server import WSGIRequestHandler
 
 DEFAULT_ORIGIN = "https://star.wmmath.xin"
 
@@ -65,19 +64,6 @@ def applied(database):
         return db.execute(
             "SELECT 1 FROM django_migrations WHERE app='api' AND name='0001_initial'"
         ).fetchone() is not None
-
-
-class ProductionHandler(WSGIRequestHandler):
-    """Keep credentials and bodies out of the journal; Nginx logs the request."""
-
-    server_version = "StarfieldAPI"
-    sys_version = ""
-    # Same 15-second body deadline as the legacy service: a client that stalls
-    # mid-request gets 408 instead of pinning a worker thread forever.
-    timeout = 15
-
-    def log_message(self, *_args):
-        pass
 
 
 def main(argv=None):
@@ -135,12 +121,12 @@ def main(argv=None):
 
     from wsgiref.simple_server import make_server
 
-    from starfield.testing import ThreadingWSGIServer
+    from starfield.server import StarfieldHandler, ThreadingWSGIServer
     from starfield.wsgi import application
 
     server = make_server(args.host, args.port, application,
                          server_class=ThreadingWSGIServer,
-                         handler_class=ProductionHandler)
+                         handler_class=StarfieldHandler)
     server.origin, server.secure = origin, secure
 
     def stop(*_args):
