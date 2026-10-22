@@ -1,0 +1,3 @@
+# Django backend for Starfield.  The legacy standard-library service in
+# backend/ stays authoritative until the deployment switch (PR 3).
+Django==5.2.7

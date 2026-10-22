@@ -1,0 +1,76 @@
+"""Django settings for the Starfield API.
+
+The API keeps the contracts of the legacy backend/ service: loopback bind,
+exact Origin checking, a custom X-CSRF-Token header, hashed session tokens and
+SQLite with explicit transactions.  Django's session, auth, admin, messages and
+staticfiles apps are therefore not installed; the tables are managed by
+api.models with db_table names identical to the existing database so that
+"manage.py migrate --fake-initial" adopts a live database without moving rows.
+"""
+import os
+import pathlib
+
+BASE_DIR = pathlib.Path(__file__).resolve().parents[1]
+
+# Never protects a secret: the API does not use Django's signing framework
+# (sessions, CSRF and messages are implemented by api.middleware).  The value
+# only satisfies Django's system checks.
+SECRET_KEY = os.environ.get("STARFIELD_DJANGO_SECRET", "starfield-does-not-use-django-signing")
+
+DEBUG = False
+
+# Nginx forwards the public host.  Request origin is validated by our own
+# middleware against STARFIELD_ORIGIN, which is stricter than this list.
+ALLOWED_HOSTS = ["*"]
+
+INSTALLED_APPS = ["api.apps.ApiConfig"]
+
+MIDDLEWARE = ["api.middleware.SecurityHeadersMiddleware"]
+
+ROOT_URLCONF = "starfield.urls"
+WSGI_APPLICATION = "starfield.wsgi.application"
+
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": os.environ.get("STARFIELD_DATABASE", str(BASE_DIR / "var" / "starfield.sqlite3")),
+        "OPTIONS": {"timeout": 5},
+    }
+}
+
+# The deployment keeps SQLite under var/; both the legacy service and Nginx
+# expect that directory to exist, so create it before the first connection.
+_database = DATABASES["default"]["NAME"]
+if _database != ":memory:":
+    pathlib.Path(_database).parent.mkdir(parents=True, exist_ok=True)
+
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+# The API serves exact paths such as /api/health; never issue redirects.
+APPEND_SLASH = False
+USE_TZ = False
+
+# Request bodies are parsed by the API itself.  These limits only stop Django
+# from buffering more than the 12 MiB request cap.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 12 * 1024 * 1024
+FILE_UPLOAD_MAX_MEMORY_SIZE = 12 * 1024 * 1024
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {"stderr": {"class": "logging.StreamHandler"}},
+    "loggers": {"django": {"handlers": ["stderr"], "level": "ERROR"}},
+}
+
+from django.db.backends.signals import connection_created
+
+
+def _configure_sqlite(sender, connection, **kwargs):
+    """Keep the WAL journal used by the legacy service."""
+    if connection.vendor != "sqlite":
+        return
+    with connection.cursor() as cursor:
+        cursor.execute("PRAGMA journal_mode=WAL")
+
+
+connection_created.connect(_configure_sqlite)
