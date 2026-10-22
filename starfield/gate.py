@@ -25,6 +25,8 @@ HEAVY_LIMIT = 1
 WORKER_LIMIT = 4
 LEASE_SECONDS = 60
 POLL_SECONDS = 0.05
+# How long an unreachable Redis is skipped before the gate tries it again.
+REDIS_RETRY_SECONDS = 5.0
 
 # Each acquisition removes the leases of workers that died without releasing
 # theirs, counts the live slots and only then takes one, all inside Redis.
@@ -112,14 +114,37 @@ class Gate:
         self._semaphore = threading.BoundedSemaphore(limit)
         self._lock = threading.Lock()
         self._mode = None
+        self._retry_at = 0.0
+        self._warned = False
 
     def reset(self):
         with self._lock:
             self._mode = None
+            self._retry_at = 0.0
+            self._warned = False
             self._semaphore = threading.BoundedSemaphore(self.limit)
+
+    def _degrade(self, error):
+        """Fall back to this process's semaphore instead of refusing service.
+
+        A gate outage used to answer 503 for every request, so a Redis restart
+        took the whole site down even though the old per-process gate is a
+        perfectly serviceable (if not global) substitute.  The gate now
+        degrades, remembers when to try Redis again, and only warns once per
+        outage.
+        """
+        if not self._warned:
+            self._warned = True
+            print("starfield: gate %s unavailable (%s); using per-process slots"
+                  % (self.name, error), file=sys.stderr)
+        self._mode = "local"
+        self._retry_at = time.monotonic() + REDIS_RETRY_SECONDS
 
     def _pick(self):
         if self._mode is None:
+            self._mode = "redis" if backend() is not None else "local"
+        elif self._mode == "local" and self._retry_at and time.monotonic() >= self._retry_at:
+            self._retry_at = 0.0
             self._mode = "redis" if backend() is not None else "local"
         return self._mode
 
@@ -135,11 +160,12 @@ class Gate:
                 try:
                     taken = backend().acquire(self.name, token, self.limit, time.time())
                 except Exception as error:
-                    # Never turn a gate outage into a 500: the lease logic means
-                    # an unreachable Redis is a closed gate, not an open one.
-                    print("starfield: gate %s unavailable (%s)" % (self.name, error),
-                          file=sys.stderr)
-                    return None
+                    # A gate outage must not become an outage of the service: the
+                    # per-process semaphore still bounds concurrency, it is just
+                    # not shared.  Re-try Redis after REDIS_RETRY_SECONDS.
+                    self._degrade(error)
+                    mode = "local"
+                    taken = self._semaphore.acquire(blocking=False)
             if taken:
                 return (mode, token)
             if time.monotonic() >= deadline:
@@ -151,7 +177,12 @@ class Gate:
             return
         mode, token = handle
         if mode == "local":
-            self._semaphore.release()
+            try:
+                self._semaphore.release()
+            except ValueError:
+                # reset() swapped the semaphore while this handle was held
+                # (tests, or a reload); the slot went with the old object.
+                pass
             return
         try:
             backend().release(self.name, token)

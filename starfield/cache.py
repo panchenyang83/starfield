@@ -93,7 +93,12 @@ def delete(name):
 
 
 def store(name, value, ttl=TTL):
-    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        # Encoding happens here rather than inside the connection so an
+        # unserialisable value is a miss, never a 500.
+        return
     _call(lambda connection: connection.set(PREFIX + name, encoded, ex=ttl))
 
 

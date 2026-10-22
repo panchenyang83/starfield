@@ -16,6 +16,7 @@
 | 4c | `feature/django-db-tuning` | `0003` 性能索引、SQLite PRAGMA 调优、星图列表批量化（N+1 → 2 次查询）、限流 upsert、`optimize_database` 维护命令 | 已提交 PR |
 | 5 | `feature/django-production` | gunicorn 多进程、Redis 共享闸门、Nginx 边缘限流与 `/tools` 拒绝、备份/维护 timer、安装脚本 | 已提交 PR |
 | 5b | `feature/django-cache` | Redis 会话与星图缓存（墓碑 + 代际失效）、限流计数原子化 | 已提交 PR |
+| 5b+ | `feature/django-cache` | 复核修复：闸门在 Redis 故障时降级而不是全站 503；真 Lua 脚本测试与「缓存开启下的全量契约复跑」 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -283,8 +284,13 @@ SQLite 版限流靠写锁串行化，多 worker 时每个进程各算一份配�
 - 每次取槽是一个 Lua 脚本：先清掉过期租约、再数活着的租约、最后写入自己的租约，
   两步之间不会被别的 worker 插进来。
 - 租约 `LEASE_SECONDS=60`：worker 被 kill 时槽不会永久占死，60 秒后自动失效。
-- Redis 连不上或超时一律**关闭闸门**（返回 `None` → 503），不会退化成“随便进”。
-- 没配 Redis 时行为与单进程完全一致（开发、契约测试、应急单进程部署）。
+- Redis 连不上、超时或脚本报错时**退到本进程的信号量**，而不是让每个请求都 503：
+  并发仍然被限制（4 个工作槽 / 1 个重槽），只是这份上限变成“每个进程一份”。
+  每次故障只打一条告警（`starfield: gate heavy unavailable (...); using per-process slots`），
+  `REDIS_RETRY_SECONDS=5` 后自动再试 Redis，恢复即回到跨进程共享，无需重启。
+  取舍是可用性优先：Redis 抖一下不该等于整站 503，这与缓存层“故障退回数据库”同一原则。
+- 是否共享由 `gate.redis_configured()` 决定，所以没配 Redis 时（开发、契约测试、
+  应急单进程部署）行为与单进程完全一致，`GateMiddleware` 直接放行不取槽。
 - 工作线程闸门 `WORKER`（4 个槽）由 `api/middleware.GateMiddleware` 执行，只在配置了
   Redis 时生效，拒绝时仍是 `503 {"code":"overloaded"}` + `Retry-After: 3`；
   单进程入口 `starfield/serve.py` 沿用 `starfield/server.py` 里的 `worker_slots`。
@@ -446,6 +452,16 @@ starfield-maintain.timer`。
   放行；`configure_site()` 读 `STARFIELD_ORIGIN` / `STARFIELD_INSECURE`。
 - `tests/test_cache_limits.py`：用进程内 Redis 替身跑会话/星图缓存的命中、墓碑遮罩、
   代际失效、故障退回，以及限流的允许/拒绝/窗口重置、Redis 不可用时退回 SQLite。
+- `tests/test_redis_lua.py`：**真 Lua** 执行仓库里那两段脚本（`fakeredis` + `lupa`，
+  不是 Python 仿写）：限流的放行/拒绝/拒绝前不自增/多桶按序检查/窗口过期/桶名为
+  sha256、闸门的 1 个重槽与 4 个工作槽、租约过期回收、故障降级到进程内槽位并只告警一次、
+  5 秒后自动回到 Redis；缓存命令的 JSON 往返、墓碑 TTL、代际自增、故障当未命中。
+- `tests/test_cache_http.py`：把 `tests/test_accounts.py` 的**全部契约**在
+  「Redis 缓存 + Redis 闸门」打开的情况下再跑一遍（真 HTTP），另加：会话命中与
+  登出墓碑、星图缓存与保存后 bump（绕过服务直接改库也读不到）、根删除后
+  `/api/session` 的 node 变 `null`、注册第 6 次 429 且 `rate_limits` 表仍为空、
+  占满工作槽得到 503 overloaded、占满重槽时写请求 503 busy 而 `/api/health` 与
+  `/api/nodes` 仍 200、Redis 故障时闸门降级与缓存退回但请求照常成功。
 - `tests/test_backup_script.py`：`deploy/backup.sh` 用真实旧库跑一遍——副本可打开且数据完整、
   `0600`、`files/` 快照、按保留份数清理、库不存在时失败而不是写空副本。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
@@ -453,6 +469,7 @@ starfield-maintain.timer`。
 CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
 `django` job 安装 `requirements.txt` 后依次运行 `manage.py check`、migration 漂移
 检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、缓存与限流用例、
+真 Lua 脚本用例与「缓存开启下的契约复跑」（`pip install fakeredis lupa`，仅该步骤安装）、
 部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本用例、`starfield/serve.py` 的
 真实启动探针（含 `Server` 头与尾斜杠 404）以及 gunicorn 的生产路径探针，
 最后接管既有库：造一个旧实现的库，先 `verify_legacy_schema` 再 `--fake-initial`，

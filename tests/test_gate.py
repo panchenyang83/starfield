@@ -2,8 +2,9 @@
 
 Backend/server.py kept two semaphores in process memory.  gunicorn runs
 several workers, so the slots moved into Redis (starfield/gate.py); these
-tests drive the lease logic with an in-memory backend and cover the
-"Redis is down" path, which must close the gate rather than answer 500.
+tests drive the lease logic with an in-memory backend and cover the "Redis is
+down" path, which must degrade to this process's semaphore -- still bounded,
+just not shared -- rather than answering 503 for every request.
 """
 import os
 import threading
@@ -108,7 +109,7 @@ class GateTests(unittest.TestCase):
         time.sleep(0.1)
         self.assertIsNotNone(second.acquire())
 
-    def test_unreachable_redis_closes_the_gate_instead_of_raising(self):
+    def test_unreachable_redis_degrades_to_the_local_gate_instead_of_raising(self):
         class Broken:
             def acquire(self, *_args):
                 raise RuntimeError("connection refused")
@@ -118,9 +119,38 @@ class GateTests(unittest.TestCase):
 
         gate.configure(Broken())
         unit = gate.Gate("heavy", 1)
-        self.assertIsNone(unit.acquire())
+        # A cache outage used to become a site outage: every request answered
+        # 503.  The gate now keeps serving with the per-process semaphore.
+        handle = unit.acquire()
+        self.assertEqual(handle[0], "local")
+        self.assertIsNone(unit.acquire())  # the local limit still applies
+        unit.release(handle)
+        self.assertIsNotNone(unit.acquire())
         # Releasing a lease the backend never stored must not raise either.
         unit.release(("redis", "token"))
+
+    def test_the_gate_returns_to_redis_once_it_is_reachable_again(self):
+        class Broken:
+            def acquire(self, *_args):
+                raise RuntimeError("connection refused")
+
+            def release(self, *_args):
+                pass
+
+        saved = gate.REDIS_RETRY_SECONDS
+        gate.REDIS_RETRY_SECONDS = 0.0
+        try:
+            gate.configure(Broken())
+            unit = gate.Gate("heavy", 1)
+            first = unit.acquire()
+            self.assertEqual(first[0], "local")
+            unit.release(first)
+            gate.configure(FakeBackend())
+            handle = unit.acquire()
+        finally:
+            gate.REDIS_RETRY_SECONDS = saved
+        self.assertEqual(handle[0], "redis")
+        unit.release(handle)
 
     def test_redis_configured_follows_the_backend(self):
         self.assertFalse(gate.redis_configured())
