@@ -4,7 +4,7 @@ import { AccountClient, mergeNodes, legacyImportCandidate, validateCredentials }
 import { createSpaceUI } from './spaces.js';
 import { createDemoSpaces } from './demo-spaces.js';
 import { createPanelControls } from './panels.js';
-import { VIEW_KEY, DRAFT_KEY, normalizeView, viewControls, listSummary, cardLabel, draftPayload, draftIsEmpty, readDraft, draftNotice } from './view-state.js';
+import { VIEW_KEY, DRAFT_KEY, normalizeView, preferredView, viewControls, scopeSummary, cardLabel, mySeat, draftPayload, draftIsEmpty, readDraft, draftNotice } from './view-state.js';
 
 const $ = id => document.getElementById(id);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -20,6 +20,7 @@ const mapViews=new Map();
 let accountReady=false, accountBusy=false, authMode='login', afterAuthAction=null, publicGeneration=0, spaceGeneration=0;
 let editorRevision=null, editorOwner=null, saving=false, conflict=false, fileReading=false, editorGeneration=0, accountProblem='';
 let viewMode='map', lastFiltered=[], editorDirty=false, draftTimer;
+let listScope='all', viewExplicit=false, searchToken=0, searchTimer, searchSpacesBox=null;
 const text = (tag, content, className) => { const el = document.createElement(tag); el.textContent = content; if (className) el.className = className; return el; };
 const button = (content, className, action) => { const el = text('button', content, className); el.type = 'button'; el.addEventListener('click', action); return el; };
 const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -48,10 +49,47 @@ function renderSearch(list) {
   const query = $('search').value.trim();
   const box = $('searchResults'); box.replaceChildren(); box.hidden = !query;
   box.setAttribute('aria-label', query ? `搜索结果，${list.length} 条` : '搜索结果');
-  if (!query) return;
+  if (!query) { searchToken++; searchSpacesBox = null; return; }
   if (!list.length) box.append(text('div', '还没有找到这颗星。试试“数学”“音乐”，或切换到全部星团。', 'empty-search'));
   list.slice(0, 8).forEach(n => { const el = button('', 'search-result', () => { selectNode(n); box.hidden = true; $('search').blur(); }); el.append(text('span', n.name), text('small', `${n.owner} · ${n.tags.join(' / ')}`)); box.append(el); });
   if (list.length > 8) box.append(text('div', `找到 ${list.length} 个星系，显示前 8 个`, 'empty-search'));
+  const spaces = text('div', '', 'search-spaces'); spaces.id = 'searchSpaces'; spaces.hidden = true; box.append(spaces);
+  // Held directly: the dropdown is rebuilt on every keystroke, so an id lookup
+  // would race the next render.
+  searchSpacesBox = spaces;
+  scheduleSpaceSearch(query);
+}
+// Galaxies come from the nodes already in memory, so they answer instantly;
+// rooms and notes need one bounded request. A late answer is dropped by token.
+function scheduleSpaceSearch(query) {
+  const token = ++searchToken;
+  clearTimeout(searchTimer);
+  if (!query) return;
+  searchTimer = setTimeout(async () => {
+    let body;
+    try {
+      const response = await fetch('/api/search?q=' + encodeURIComponent(query), {headers:{Accept:'application/json'}});
+      if (token !== searchToken || !response.ok) return;
+      body = await response.json();
+    } catch { return; }
+    if (token !== searchToken) return;
+    paintSpaces(body && body.spaces);
+  }, 250);
+}
+function paintSpaces(rows) {
+  const box = searchSpacesBox; if (!box) return;
+  const found = Array.isArray(rows) ? rows : [];
+  box.replaceChildren(); box.hidden = !found.length;
+  if (!found.length) return;
+  box.append(text('div', '书房与空间', 'search-group-label'));
+  found.forEach(space => {
+    const el = button('', 'search-result', () => {
+      $('searchResults').hidden = true; $('search').blur();
+      if (spacesUI) spacesUI.go(space.id); else notify('这个空间暂时打不开。');
+    });
+    el.append(text('span', space.title), text('small', `@ ${space.owner} · ${space.kindLabel}${space.match === 'text' ? ' · 正文命中' : ''}`));
+    box.append(el);
+  });
 }
 function setCluster(id) {
   cluster = id; applyFilters();
@@ -72,7 +110,14 @@ function renderClusters() {
 }
 // The map is the default view; the list is the same data in a form that works
 // without WebGL, without a mouse, and for anyone who would rather read than fly.
-function storedView(){ try { return normalizeView(localStorage.getItem(VIEW_KEY)); } catch { return 'map'; } }
+// A first visit opens on the list (a guest has nothing to fly to yet); an
+// explicit choice, a ?view= link or an existing account keeps the map.
+function storedView(){
+  let stored=null; try { stored=localStorage.getItem(VIEW_KEY); } catch {}
+  const choice=preferredView({stored,signedIn:Boolean(account.user),search:location.search});
+  viewExplicit=choice.explicit;
+  return choice.view;
+}
 function setView(view,{focus=false}={}) {
   viewMode = universe ? normalizeView(view) : 'list';
   const controls = viewControls(viewMode);
@@ -86,30 +131,63 @@ function setView(view,{focus=false}={}) {
   $('viewToggleLabel').textContent = universe ? controls.label : '列表';
   if (viewMode === 'list') { renderList(filterNodes(nodes,{query:$('search').value.trim(),cluster})); if (focus) focusFirstCard(); }
   else if (focus) $('viewToggle').focus();
-  try { localStorage.setItem(VIEW_KEY, viewMode); } catch {}
+  // Only a real choice is remembered; an automatic landing stays automatic so
+  // signing in later can still open the map.
+  if (viewExplicit) try { localStorage.setItem(VIEW_KEY, viewMode); } catch {}
+}
+function makeCard(n, className = 'star-card') {
+  const card = button('', className, () => selectNode(n, false));
+  card.dataset.nodeId = n.id;
+  card.setAttribute('aria-label', cardLabel(n));
+  if (selected?.id === n.id) card.setAttribute('aria-current', 'true');
+  const head = text('span', '', 'star-card-head');
+  head.append(text('span', n.name, 'star-card-name'), text('span', `@ ${n.owner}`, 'star-card-owner'));
+  const meta = text('span', '', 'star-card-meta');
+  (n.tags || []).forEach(t => meta.append(text('span', `#${t}`, 'star-card-tag')));
+  meta.append(text('span', isOwn(n) ? '我的星系' : demoNodes.some(d => d.id === n.id) ? '示例' : '用户星系', 'star-card-kind'),
+              text('span', `${n.children.length} 个空间`, 'star-card-count'));
+  card.append(head, text('span', n.bio || '这颗星还没有写下介绍。', 'star-card-bio'), meta);
+  return card;
+}
+function renderRecent(list) {
+  const strip = $('recentStrip'), cards = $('recentCards');
+  // Demo profiles are always present, so "recently lit" only means real
+  // accounts, kept in the newest-first order /api/nodes returned.
+  const recent = listScope === 'mine' ? [] : list.filter(n => !demoNodes.some(d => d.id === n.id)).slice(0, 5);
+  strip.hidden = !recent.length;
+  cards.replaceChildren();
+  recent.forEach(n => { const row = text('div', '', 'recent-row'); row.setAttribute('role', 'listitem'); row.append(makeCard(n, 'star-card recent-card')); cards.append(row); });
+}
+function renderMySeat() {
+  const seat = $('mySeat'), info = mySeat(account.user, personal);
+  if (!info) { seat.hidden = true; return; }
+  seat.hidden = false;
+  $('mySeatName').textContent = info.label;
+  $('mySeatMeta').textContent = info.meta;
+}
+function setScope(scope) {
+  listScope = scope === 'mine' ? 'mine' : 'all';
+  $('scopeAll').classList.toggle('active', listScope === 'all');
+  $('scopeAll').setAttribute('aria-pressed', String(listScope === 'all'));
+  $('scopeMine').classList.toggle('active', listScope === 'mine');
+  $('scopeMine').setAttribute('aria-pressed', String(listScope === 'mine'));
+  if (listScope === 'mine' && !account.user) notify('登录后可以在这里整理自己的星系。');
+  renderList(lastFiltered);
 }
 function renderList(list) {
   lastFiltered = list;
   const item = clusters.find(c => c.id === cluster);
-  $('listTitle').textContent = item ? `${item.name}星团` : '全部星海';
+  const visible = listScope === 'mine' ? list.filter(isOwn) : list;
+  $('listTitle').textContent = listScope === 'mine' ? '我的星系' : item ? `${item.name}星团` : '全部星海';
   $('listSummary').textContent = universe
-    ? listSummary({count:list.length, clusterName:item ? item.name : '', query:$('search').value.trim()})
-    : `${list.length} 个星系 · 此设备暂时无法显示三维星图，已停在列表视图`;
+    ? scopeSummary({scope:listScope, count:visible.length, clusterName:item ? item.name : '', query:$('search').value.trim()})
+    : `${visible.length} 个星系 · 此设备暂时无法显示三维星图，已停在列表视图`;
+  renderRecent(list);
+  renderMySeat();
   const box = $('fallbackNodes'); box.replaceChildren();
-  if (!list.length) { box.append(text('p','没有找到符合条件的星系。试试清空搜索，或切回“全部”。','star-list-empty')); return; }
-  list.forEach(n => {
-    const card = button('','star-card',()=>selectNode(n,false));
-    card.dataset.nodeId = n.id;
-    card.setAttribute('aria-label', cardLabel(n));
-    if (selected?.id === n.id) card.setAttribute('aria-current','true');
-    const head = text('span','','star-card-head');
-    head.append(text('span',n.name,'star-card-name'), text('span',`@ ${n.owner}`,'star-card-owner'));
-    const meta = text('span','','star-card-meta');
-    (n.tags || []).forEach(t => meta.append(text('span',`#${t}`,'star-card-tag')));
-    meta.append(text('span',isOwn(n) ? '我的星系' : demoNodes.some(d => d.id === n.id) ? '示例' : '用户星系','star-card-kind'), text('span',`${n.children.length} 个空间`,'star-card-count'));
-    card.append(head, text('span', n.bio || '这颗星还没有写下介绍。','star-card-bio'), meta);
-    const row = text('div','','star-card-row'); row.setAttribute('role','listitem'); row.append(card); box.append(row);
-  });
+  if (listScope === 'mine' && !account.user) { box.append(text('p','登录后可以在这里整理自己的星系。','star-list-empty')); return; }
+  if (!visible.length) { box.append(text('p','没有找到符合条件的星系。试试清空搜索，或切回“全部”。','star-list-empty')); return; }
+  visible.forEach(n => { const row = text('div','','star-card-row'); row.setAttribute('role','listitem'); row.append(makeCard(n)); box.append(row); });
 }
 function focusFirstCard(){ requestAnimationFrame(()=>{ const first = $('fallbackNodes').querySelector('.star-card'); if (first) first.focus(); }); }
 function syncListSelection(){ $('fallbackNodes').querySelectorAll('.star-card').forEach(card => { if (card.dataset.nodeId === selected?.id) card.setAttribute('aria-current','true'); else card.removeAttribute('aria-current'); }); }
@@ -187,7 +265,7 @@ function openAccount(action=null) {
   afterAuthAction=action;$('accountError').textContent=accountProblem;
   renderAccount();if(!$('accountDialog').open)$('accountDialog').showModal();
 }
-function syncSession() {personal=account.node;accountReady=true;accountProblem='';rebuildNodes();renderAccount();spacesUI?.ready();spacesUI?.accountChanged();}
+function syncSession() {personal=account.node;accountReady=true;accountProblem='';rebuildNodes();renderAccount();spacesUI?.ready();spacesUI?.accountChanged();if(!viewExplicit&&account.user&&viewMode!=='map')setView('map');}
 function expireSession() {
   account.epoch++;account.user=null;account.csrfToken=null;account.node=null;personal=null;
   rebuildNodes();renderAccount();
@@ -416,7 +494,7 @@ $('search').addEventListener('focus',()=>{if($('search').value.trim())applyFilte
 $('search').addEventListener('keydown',e=>{const results=[...$('searchResults').querySelectorAll('.search-result')];if(e.key==='ArrowDown'&&results.length){e.preventDefault();results[0].focus();return;}if(e.key==='Enter'){const first=filterNodes(nodes,{query:$('search').value,cluster})[0];if(first){selectNode(first);$('searchResults').hidden=true;$('search').blur();}}if(e.key==='Escape'){$('searchResults').hidden=true;$('search').blur();}});
 $('searchResults').addEventListener('keydown',e=>{const results=[...$('searchResults').querySelectorAll('.search-result')];if(!results.length)return;const index=results.indexOf(document.activeElement);if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const step=e.key==='ArrowDown'?1:-1;results[(index+step+results.length)%results.length].focus();}else if(e.key==='Escape'){e.preventDefault();$('searchResults').hidden=true;$('search').focus();}});
 document.addEventListener('pointerdown',e=>{if(!e.target.closest('.search-wrap'))$('searchResults').hidden=true;});
-document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||spacesUI?.active||$('editorDialog').open||$('spaceDialog').open||$('accountDialog').open||/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))return;if(e.key==='/'){e.preventDefault();$('search').focus();}else if(e.key==='v'||e.key==='V'){e.preventDefault();setView(viewMode==='map'?'list':'map',{focus:true});}});
+document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||spacesUI?.active||$('editorDialog').open||$('spaceDialog').open||$('accountDialog').open||/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))return;if(e.key==='/'){e.preventDefault();$('search').focus();}else if(e.key==='v'||e.key==='V'){e.preventDefault();viewExplicit=true;setView(viewMode==='map'?'list':'map',{focus:true});}});
 $('wanderBtn').addEventListener('click',()=>{const candidates=filterNodes(nodes,{cluster}).filter(n=>n.id!==selected?.id);if(candidates.length)selectNode(candidates[Math.floor(Math.random()*candidates.length)]);});
 $('rotateBtn').classList.toggle('active',autoRotate);
 function updateRotation(){const label=autoRotate?'暂停自动旋转':'开启自动旋转';$('rotateBtn').classList.toggle('active',autoRotate);$('rotateBtn').setAttribute('aria-label',label);$('rotateBtn').title=label;universe?.setAutoRotate(autoRotate);}
@@ -424,15 +502,19 @@ $('rotateBtn').addEventListener('click',()=>{autoRotate=!autoRotate;updateRotati
 $('zoomIn').addEventListener('click',()=>universe?.zoom(1));
 $('zoomOut').addEventListener('click',()=>universe?.zoom(-1));
 $('resetBtn').addEventListener('click',()=>{$('search').value='';setCluster('all');});
-$('viewToggle').addEventListener('click',()=>{if(!universe){notify('此设备暂时无法显示三维星图，可以先在列表里浏览。');return;}setView(viewMode==='map'?'list':'map',{focus:true});});
-$('listBackToMap').addEventListener('click',()=>{if(!universe){notify('此设备暂时无法显示三维星图，可以先在列表里浏览。');return;}setView('map',{focus:true});});
-document.querySelector('.skip-link').addEventListener('click',e=>{e.preventDefault();setView('list',{focus:true});});
+$('viewToggle').addEventListener('click',()=>{if(!universe){notify('此设备暂时无法显示三维星图，可以先在列表里浏览。');return;}viewExplicit=true;setView(viewMode==='map'?'list':'map',{focus:true});});
+$('mySeatOpen').addEventListener('click', () => { if (personal) selectNode(personal, false); });
+$('mySeatEdit').addEventListener('click', () => openEditor('edit'));
+$('listBackToMap').addEventListener('click',()=>{if(!universe){notify('此设备暂时无法显示三维星图，可以先在列表里浏览。');return;}viewExplicit=true;setView('map',{focus:true});});
+$('scopeAll').addEventListener('click',()=>setScope('all'));
+$('scopeMine').addEventListener('click',()=>setScope('mine'));
+document.querySelector('.skip-link').addEventListener('click',e=>{e.preventDefault();viewExplicit=true;setView('list',{focus:true});});
 $('closeSpace').addEventListener('click',()=>$('spaceDialog').close());
 $('spaceDialog').addEventListener('close',()=>{if(!$('spaceDialog').open){spaceGeneration++;$('spaceFrame').srcdoc='';}});
 for(const dialog of [$('editorDialog'),$('spaceDialog'),$('accountDialog')])dialog.addEventListener('click',e=>{if(e.target===dialog){const r=dialog.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close();}});
 try{universe=createUniverse($('universe'),{nodes,clusters,onSelect:n=>spacesUI?.galaxy?spacesUI.go(n.id):selectNode(n),onHover:(n,p)=>{const box=$('hoverCard');box.hidden=!n||Boolean(spacesUI?.active);if(n){box.replaceChildren(text('span',n.name),text('small',`${n.owner} · 点击进入星系`));box.style.left=`${Math.min(p.x+18,innerWidth-210)}px`;box.style.top=`${Math.min(p.y+18,innerHeight-100)}px`;}}});updateRotation();}
 catch(err){console.error('Starfield scene unavailable',err);setView('list');}
-renderClusters();selected=demoNodes.find(n=>n.featured)||demoNodes[0];renderDetail();applyFilters();if(universe)setView(storedView());
+renderClusters();selected=demoNodes.find(n=>n.featured)||demoNodes[0];renderDetail();applyFilters();setView(universe?storedView():'list');
 spacesUI=createSpaceUI({account,notify,demoSpaces,panels,onDeleted:result=>{publicGeneration++;spaceGeneration++;const previous=personal?.id;account.node=result.node;personal=result.node;publicNodes=publicNodes.filter(n=>n.id!==previous);if(personal)publicNodes.push(asSummary(personal));rebuildNodes();renderAccount();},legacyHtml:templateHtml,login:()=>openAccount(),enterMap:(list,id)=>{if(!worldView)worldView=universe?.getView();if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=id;universe?.setNodes(list);universe?.setFilter(null);if(mapViews.has(id))universe?.setView(mapViews.get(id));else universe?.reset();},leaveMap:()=>{if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=null;universe?.setNodes(nodes);applyFilters();if(worldView){universe?.setView(worldView);worldView=null;}}});
 if(location.hash.startsWith('#space/d-'))spacesUI.ready();
 renderAccount();connectAccounts();loadPublicNodes();

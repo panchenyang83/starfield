@@ -21,6 +21,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 5 | `feature/django-production` | gunicorn 多进程、Redis 共享闸门、Nginx 边缘限流与 `/tools` 拒绝、备份/维护 timer、安装脚本 | 已合并（#8） |
 | 5b | `feature/django-cache` | Redis 会话与星图缓存（墓碑 + 代际失效）、限流计数原子化 | 已合并（#9） |
 | 5b+ | `feature/django-cache` | 复核修复：闸门在 Redis 故障时降级而不是全站 503；真 Lua 脚本测试与「缓存开启下的全量契约复跑」 | 已合并（#9） |
+| 6 | `feature/discovery` | 发现路径：`GET /api/search`（星系 + 公开空间）、列表页「最近点亮」与「全部 / 我的」、游客默认列表 / 登录默认星图、`?view=` 链接 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -46,6 +47,7 @@ api/http.py                      请求信封校验与 JSON 响应
 api/security.py                  scrypt、会话令牌、CSRF 派生（与旧库通用）
 api/service.py                   账号、会话、星图存取
 api/spaces.py                    空间树与可见性
+api/search.py                    公开搜索：星系摘要 + 可见空间（递归 CTE 判可见）
 api/files.py                     分片上传、磁盘配额、文件读取
 api/deletion.py                  删除预览与级联删除
 api/views.py                     路由与响应，含静态预览、并发闸门与超时
@@ -138,6 +140,7 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
   `POST /api/auth/password`
 - `GET /api/session`
 - `GET /api/nodes`、`GET /api/nodes/<id>`、`PUT /api/me/node`
+- `GET /api/search?q=`（公开只读：星系摘要 + 整条链都公开的空间）
 - `GET /api/spaces/root/<nodeId>`、`GET /api/spaces/<spaceId>`、
   `GET /api/spaces/<spaceId>/delete-preview`
 - `POST /api/spaces/<spaceId>/children`、`PUT /api/spaces/<spaceId>`、
@@ -157,6 +160,30 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
 `404 {"error":"没有找到这个页面。","code":"not_found"}`，与旧实现的 secure 模式一致；
 只有在 `--dev` 下 `starfield/serve.py` 才会从 `dist/` 提供静态预览，并且仍然拒绝
 `..`、`.` 段与目录外路径。
+
+## 发现路径：搜索与列表（阶段 6）
+
+地图回答「旁边是什么」，但从前的入口只有「找到一颗星」。阶段 6 补上文字侧的发现路径，
+`dist/` 的视觉与三维场景没有改动。
+
+- **`GET /api/search?q=`**：匿名、只读、有界。查询去空白后必须是 1–60 个字符，否则
+  `400 code=search`（『请输入要搜索的内容。』/『搜索内容最多 60 个字符。』）。返回
+  `{"query","nodes","spaces","truncated"}`，两组各最多 10 条；`truncated` 表示被截断。
+  - `nodes`：只读 `nodes.summary_data`（匿名列表已经公开的摘要，HTML 已在写入时剥掉），
+    因此搜索结果永远不会比 `GET /api/nodes` 泄露更多东西。
+  - `spaces`：一条递归 CTE（`api/search.py` 的 `VISIBLE`）先求出「根与整条链都 public」
+    的空间集合，再匹配标题；`kind='writing'` 的空间额外匹配正文 `payload.text`。命中项带
+    `match: title|text`，前端据此显示「正文命中」。
+  - 两处 `LIKE` 都转义了反斜杠、`%` 与 `_`，所以搜 `%` 不会把整个库捞出来。
+- **列表页**（`dist/app.js`）：头部新增「最近点亮」（`/api/nodes` 按 `-updated_at`
+  返回顺序里前 5 个真实账号，示例节点不参与）与「全部 / 我的」范围切换；「我的」复用
+  已有的 `isOwn` 判定，未登录时给提示而不是空白。
+- **我的坐标**：登录后列表头多一条自身星系摘要（用户名、空间数、标签数）与「打开 / 编辑」两个按钮，数据来自已缓存的 `GET /api/nodes` 列表，不新增端点。
+- **默认视图**：首次访问落在列表（游客没有可飞的坐标），登录后自动回到星图；一旦用户
+  自己切换过、或链接带 `?view=list|map`，选择就写入 `localStorage`（`xingyu.view.v1`）
+  并被尊重。
+- **搜索框**：星系命中仍在内存里即时计算；空间与笔记命中走一次 `/api/search`
+  （250 ms 防抖，响应带序号，过期答案直接丢弃），点结果调用 `spacesUI.go(id)` 打开空间。
 
 ## 性能与维护（阶段 4c）
 

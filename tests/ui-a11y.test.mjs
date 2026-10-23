@@ -68,6 +68,38 @@ test('every element id used by app.js exists in index.html', () => {
   assert.deepEqual(missing, [], 'app.js looks up ids that the page never defines');
 });
 
+test('the list header offers scope and a recently-lit strip', () => {
+  assert.match(html, /<div class="list-scope" role="group" aria-label="列表范围">/);
+  assert.match(html, /<button id="scopeAll" class="control active" type="button" aria-pressed="true">全部<\/button>/);
+  assert.match(html, /<button id="scopeMine" class="control" type="button" aria-pressed="false">我的<\/button>/);
+  assert.match(html, /<div id="recentStrip" class="recent-strip" hidden>/);
+  assert.match(html, /<div id="recentCards" class="recent-cards" role="list"/);
+  assert.match(app, /listScope === 'mine' \? list\.filter\(isOwn\) : list/);
+  assert.match(app, /\.slice\(0, 5\)/);
+});
+
+test('space search is debounced and drops late answers', () => {
+  assert.match(app, /fetch\('\/api\/search\?q=' \+ encodeURIComponent\(query\)/);
+  assert.match(app, /const token = \+\+searchToken;/);
+  assert.match(app, /if \(token !== searchToken \|\| !response\.ok\) return;/);
+  assert.match(app, /searchTimer = setTimeout\(async \(\) => \{/);
+  assert.match(app, /spacesUI\.go\(space\.id\)/);
+  assert.match(css, /\.search-group-label\{/);
+});
+
+test('the signed-in reader can open their own constellation from the list', () => {
+  assert.match(html, /id="mySeat"/);
+  assert.match(html, /id="mySeatName"/);
+  assert.match(html, /id="mySeatMeta"/);
+  assert.match(html, /id="mySeatOpen"[^>]*>打开我的星系</);
+  assert.match(html, /id="mySeatEdit"[^>]*>编辑我的星系</);
+  assert.match(app, /info = mySeat\(account\.user, personal\)/);
+  assert.match(app, /\$\('mySeatOpen'\)\.addEventListener\('click', \(\) => \{ if \(personal\) selectNode\(personal, false\); \}\)/);
+  assert.match(app, /\$\('mySeatEdit'\)\.addEventListener\('click', \(\) => openEditor\('edit'\)\)/);
+  assert.match(css, /\.my-seat\{/);
+  assert.match(css, /@media \(max-width:700px\)\{\.my-seat\{/);
+});
+
 test('the space-reopen slice still contains only openSpace', () => {
   const slice = app.slice(app.indexOf('function openSpace('), app.indexOf('function updateTemplates('));
   assert.equal([...slice.matchAll(/^function /gm)].length, 1);

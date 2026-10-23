@@ -11,7 +11,50 @@ export function normalizeView(value) {
   return value === 'list' ? 'list' : 'map';
 }
 
+// Same parse, but "nothing was ever chosen" stays distinguishable from an
+// explicit "map": that is what lets a first visit open on the list while a
+// returning reader keeps the view they picked.
+export function parseStoredView(raw) {
+  return raw === 'list' || raw === 'map' ? raw : null;
+}
+
+// ?view=list wins over storage and is what a shared link uses.
+export function urlView(search) {
+  const match = /[?&]view=([a-z]+)/i.exec(String(search ?? ''));
+  return match && /^(list|map)$/i.test(match[1]) ? match[1].toLowerCase() : null;
+}
+
+// Guests land on the list (nothing to fly to without an account), signed-in
+// readers keep the map unless they explicitly saved the list.
+export function preferredView({ stored, signedIn, search } = {}) {
+  const fromUrl = urlView(search);
+  if (fromUrl) return { view: fromUrl, explicit: true };
+  const kept = parseStoredView(stored);
+  if (kept) return { view: kept, explicit: true };
+  return { view: signedIn ? 'map' : 'list', explicit: false };
+}
+
+// The list header shows "全部 / 我的"; the label follows the scope, not the view.
+export function scopeSummary({ scope, count, clusterName = '', query = '' } = {}) {
+  const base = scope === 'mine' ? `${count} 个我的星系` : `${count} 个星系`;
+  const parts = [base];
+  if (clusterName) parts.push(`${clusterName}星团`);
+  if (query) parts.push(`搜索「${query}」`);
+  return parts.join(' · ');
+}
+
 // Everything setView() needs to keep the toggle button and both surfaces in sync.
+// "我的坐标" is the signed-in reader's own constellation, kept next to the list
+// so it is reachable without hunting for one star among hundreds.
+export function mySeat(user, node) {
+  if (!user || !node) return null;
+  const spaces = Array.isArray(node.children) ? node.children.length : 0;
+  const tags = Array.isArray(node.tags) ? node.tags.length : 0;
+  const parts = [`${spaces} 个空间`];
+  if (tags) parts.push(`${tags} 个标签`);
+  return { label: `@ ${user.username ?? ''}`, meta: parts.join(' · '), spaces, tags };
+}
+
 export function viewControls(view) {
   const list = view === 'list';
   return {
