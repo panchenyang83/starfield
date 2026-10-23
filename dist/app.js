@@ -4,6 +4,7 @@ import { AccountClient, mergeNodes, legacyImportCandidate, validateCredentials }
 import { createSpaceUI } from './spaces.js';
 import { createDemoSpaces } from './demo-spaces.js';
 import { createPanelControls } from './panels.js';
+import { VIEW_KEY, DRAFT_KEY, normalizeView, viewControls, listSummary, cardLabel, draftPayload, draftIsEmpty, readDraft, draftNotice } from './view-state.js';
 
 const $ = id => document.getElementById(id);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -18,6 +19,7 @@ let spacesUI=null,worldView=null;
 const mapViews=new Map();
 let accountReady=false, accountBusy=false, authMode='login', afterAuthAction=null, publicGeneration=0, spaceGeneration=0;
 let editorRevision=null, editorOwner=null, saving=false, conflict=false, fileReading=false, editorGeneration=0, accountProblem='';
+let viewMode='map', lastFiltered=[], editorDirty=false, draftTimer;
 const text = (tag, content, className) => { const el = document.createElement(tag); el.textContent = content; if (className) el.className = className; return el; };
 const button = (content, className, action) => { const el = text('button', content, className); el.type = 'button'; el.addEventListener('click', action); return el; };
 const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -38,11 +40,14 @@ function applyFilters() {
   renderSearch(list);
   document.querySelectorAll('.cluster-item').forEach(el => el.classList.toggle('active', el.dataset.cluster === cluster));
   $('nodeCount').textContent = list.length;
-  if (!universe) renderFallback(list);
+  lastFiltered = list;
+  if (viewMode === 'list') renderList(list);
+  else if (!universe) setView('list');
 }
 function renderSearch(list) {
   const query = $('search').value.trim();
   const box = $('searchResults'); box.replaceChildren(); box.hidden = !query;
+  box.setAttribute('aria-label', query ? `搜索结果，${list.length} 条` : '搜索结果');
   if (!query) return;
   if (!list.length) box.append(text('div', '还没有找到这颗星。试试“数学”“音乐”，或切换到全部星团。', 'empty-search'));
   list.slice(0, 8).forEach(n => { const el = button('', 'search-result', () => { selectNode(n); box.hidden = true; $('search').blur(); }); el.append(text('span', n.name), text('small', `${n.owner} · ${n.tags.join(' / ')}`)); box.append(el); });
@@ -65,6 +70,49 @@ function renderClusters() {
     el.append(text('span', c.id === 'all' ? '✧' : '✦','cluster-spark'), text('span',c.name,'cluster-name'), text('small',c.en), text('span',String(count).padStart(2,'0'),'cluster-number')); box.append(el);
   });
 }
+// The map is the default view; the list is the same data in a form that works
+// without WebGL, without a mouse, and for anyone who would rather read than fly.
+function storedView(){ try { return normalizeView(localStorage.getItem(VIEW_KEY)); } catch { return 'map'; } }
+function setView(view,{focus=false}={}) {
+  viewMode = universe ? normalizeView(view) : 'list';
+  const controls = viewControls(viewMode);
+  document.body.classList.toggle('list-view', viewMode === 'list');
+  $('fallback').hidden = controls.listHidden;
+  $('universe').setAttribute('aria-hidden', String(controls.mapHidden));
+  $('viewToggle').disabled = !universe;
+  $('viewToggle').setAttribute('aria-pressed', String(controls.pressed));
+  $('viewToggle').setAttribute('aria-label', universe ? controls.title : '此设备暂时无法显示三维星图');
+  $('viewToggle').title = universe ? controls.title : '此设备暂时无法显示三维星图';
+  $('viewToggleLabel').textContent = universe ? controls.label : '列表';
+  if (viewMode === 'list') { renderList(filterNodes(nodes,{query:$('search').value.trim(),cluster})); if (focus) focusFirstCard(); }
+  else if (focus) $('viewToggle').focus();
+  try { localStorage.setItem(VIEW_KEY, viewMode); } catch {}
+}
+function renderList(list) {
+  lastFiltered = list;
+  const item = clusters.find(c => c.id === cluster);
+  $('listTitle').textContent = item ? `${item.name}星团` : '全部星海';
+  $('listSummary').textContent = universe
+    ? listSummary({count:list.length, clusterName:item ? item.name : '', query:$('search').value.trim()})
+    : `${list.length} 个星系 · 此设备暂时无法显示三维星图，已停在列表视图`;
+  const box = $('fallbackNodes'); box.replaceChildren();
+  if (!list.length) { box.append(text('p','没有找到符合条件的星系。试试清空搜索，或切回“全部”。','star-list-empty')); return; }
+  list.forEach(n => {
+    const card = button('','star-card',()=>selectNode(n,false));
+    card.dataset.nodeId = n.id;
+    card.setAttribute('aria-label', cardLabel(n));
+    if (selected?.id === n.id) card.setAttribute('aria-current','true');
+    const head = text('span','','star-card-head');
+    head.append(text('span',n.name,'star-card-name'), text('span',`@ ${n.owner}`,'star-card-owner'));
+    const meta = text('span','','star-card-meta');
+    (n.tags || []).forEach(t => meta.append(text('span',`#${t}`,'star-card-tag')));
+    meta.append(text('span',isOwn(n) ? '我的星系' : demoNodes.some(d => d.id === n.id) ? '示例' : '用户星系','star-card-kind'), text('span',`${n.children.length} 个空间`,'star-card-count'));
+    card.append(head, text('span', n.bio || '这颗星还没有写下介绍。','star-card-bio'), meta);
+    const row = text('div','','star-card-row'); row.setAttribute('role','listitem'); row.append(card); box.append(row);
+  });
+}
+function focusFirstCard(){ requestAnimationFrame(()=>{ const first = $('fallbackNodes').querySelector('.star-card'); if (first) first.focus(); }); }
+function syncListSelection(){ $('fallbackNodes').querySelectorAll('.star-card').forEach(card => { if (card.dataset.nodeId === selected?.id) card.setAttribute('aria-current','true'); else card.removeAttribute('aria-current'); }); }
 function selectNode(node, fly = true) {
   if (fly && !filterNodes(nodes, {query:$('search').value.trim(),cluster}).some(n=>n.id===node.id)) {
     $('search').value=''; if(cluster!=='all'&&cluster!==node.cluster) cluster='all'; applyFilters();
@@ -73,6 +121,7 @@ function selectNode(node, fly = true) {
   panels.openDetail();
   if (fly) universe?.focusNode(node.id);
   renderDetail();
+  if (viewMode === 'list') syncListSelection();
   $('myNav').classList.toggle('active', isOwn(node));
   $('exploreNav').classList.toggle('active', !isOwn(node));
 }
@@ -254,6 +303,32 @@ function openSpace(node, child) {
   $('spaceFrame').replaceWith(frame);
 }
 function updateTemplates() { document.querySelectorAll('.template').forEach(el=>el.classList.toggle('selected',el.dataset.template===template)); }
+// Closing the editor (× or Esc) used to throw away everything typed in it.
+// A dirty draft is kept in localStorage and restored the next time the same
+// mode is opened; a successful save clears it.
+function draftSnapshot(){ return draftPayload({mode:editorMode,name:$('constellationName').value,bio:$('nodeBio').value,tags:$('nodeTags').value,template,html:importedHtml}); }
+function saveDraft(){
+  if(!editorDirty||!$('editorDialog').open)return false;
+  const draft=draftSnapshot();
+  if(draftIsEmpty(draft)){clearDraft();return false;}
+  try{localStorage.setItem(DRAFT_KEY,JSON.stringify(draft));}catch{return false;}
+  return true;
+}
+function clearDraft(){clearTimeout(draftTimer);try{localStorage.removeItem(DRAFT_KEY);}catch{}}
+function restoreDraft(){
+  let draft=null;
+  try{draft=readDraft(localStorage.getItem(DRAFT_KEY));}catch{}
+  if(!draft||draft.mode!==editorMode)return false;
+  $('constellationName').value=draft.name;
+  $('nodeBio').value=draft.bio;
+  if(editorMode!=='child')$('nodeTags').value=draft.tags;
+  if(editorMode!=='edit'){template=draft.template;updateTemplates();}
+  importedHtml=draft.html; importedName=draft.html?'已恢复的 HTML 草稿':'';
+  updateFileStatus();
+  $('formError').textContent=draftNotice(draft);
+  editorDirty=true;
+  return true;
+}
 function openEditor(mode='create') {
   if(mode==='child'&&personal&&spacesUI){spacesUI.openRoot(personal,true);return;}
   if(saving){notify('正在保存星系，请稍候。');return;}
@@ -262,7 +337,7 @@ function openEditor(mode='create') {
   editorGeneration++;editorRevision=personal?.revision??null;editorOwner=account.user.id;conflict=false;
   $('reloadEditor').hidden=true;$('reauthEditor').hidden=true;
   fileGeneration++;fileReading=false;$('saveNode').disabled=false;
-  editorMode=mode; $('editorForm').reset(); $('formError').textContent='';
+  editorMode=mode; editorDirty=false; clearTimeout(draftTimer); $('editorForm').reset(); $('formError').textContent='';
   template=mode==='edit'?(personal?.children[0]?.template||'journal'):'journal';
   importedHtml=mode==='edit'?(personal?.children[0]?.html||''):''; importedName=importedHtml?'已保存的 HTML 空间':'';
   const emptyEdit=mode==='edit'&&!personal.children.length;
@@ -274,7 +349,7 @@ function openEditor(mode='create') {
   $('nodeBio').value=mode==='edit'?personal.bio:'';
   $('nodeTags').value=mode==='edit'?personal.tags.join('，'):'';
   $('saveNode').textContent=mode==='edit'?'保存星系':mode==='child'?'点亮子星':'点亮星系 ✧';
-  updateTemplates(); updateFileStatus(); $('editorDialog').showModal();
+  updateTemplates(); updateFileStatus(); $('editorDialog').showModal(); restoreDraft();
 }
 function updateFileStatus(){ $('fileStatus').textContent=importedName; $('clearFile').hidden=!importedHtml; }
 function setEditorSaving(value) {
@@ -301,7 +376,7 @@ $('editorForm').addEventListener('submit',async e=>{
     }
     delete candidate.html;
     setEditorSaving(true);
-    const saved=await account.saveNode(candidate,editorRevision);adoptSavedNode(saved);
+    const saved=await account.saveNode(candidate,editorRevision);adoptSavedNode(saved);clearDraft();editorDirty=false;
     if(generation===editorGeneration){$('search').value='';cluster='all';applyFilters();selectNode(personal);$('editorDialog').close();}
     notify('星系已保存到服务器，所有访客都能发现你的空间。');
   }catch(err){
@@ -325,20 +400,23 @@ $('htmlFile').addEventListener('change',async e=>{
   if(!/\.html?$/i.test(file.name)){notify('请选择 .html 或 .htm 文件。');e.target.value='';return;}
   if(file.size>2*1024*1024){notify('HTML 文件超过 2 MB，请缩小后重试。');e.target.value='';return;}
   fileReading=true;$('saveNode').disabled=true;
-  try{const html=await file.text();if(generation!==fileGeneration||!$('editorDialog').open)return;if(!html.trim())throw new Error('文件为空，请选择包含内容的 HTML 文件。');importedHtml=html;importedName=`${file.name} · ${(file.size/1024).toFixed(1)} KB`;updateFileStatus();}catch(err){if(generation===fileGeneration)notify(err.message||'文件读取失败，请重新选择。');}finally{if(generation===fileGeneration){fileReading=false;$('saveNode').disabled=saving||conflict;}}
+  try{const html=await file.text();if(generation!==fileGeneration||!$('editorDialog').open)return;if(!html.trim())throw new Error('文件为空，请选择包含内容的 HTML 文件。');importedHtml=html;importedName=`${file.name} · ${(file.size/1024).toFixed(1)} KB`;editorDirty=true;updateFileStatus();}catch(err){if(generation===fileGeneration)notify(err.message||'文件读取失败，请重新选择。');}finally{if(generation===fileGeneration){fileReading=false;$('saveNode').disabled=saving||conflict;}}
 });
-$('clearFile').addEventListener('click',()=>{fileGeneration++;fileReading=false;$('saveNode').disabled=saving||conflict;importedHtml='';importedName='';$('htmlFile').value='';updateFileStatus();});
-$('editorDialog').addEventListener('close',()=>{fileGeneration++;fileReading=false;editorGeneration++;$('saveNode').disabled=saving;});
-document.querySelectorAll('.template').forEach(el=>el.addEventListener('click',()=>{template=el.dataset.template;updateTemplates();}));
-document.querySelectorAll('.close-editor').forEach(el=>el.addEventListener('click',()=>$('editorDialog').close()));
+$('clearFile').addEventListener('click',()=>{fileGeneration++;fileReading=false;$('saveNode').disabled=saving||conflict;importedHtml='';importedName='';$('htmlFile').value='';editorDirty=true;updateFileStatus();});
+$('editorDialog').addEventListener('close',()=>{fileGeneration++;fileReading=false;editorGeneration++;clearTimeout(draftTimer);editorDirty=false;$('saveNode').disabled=saving;});
+$('editorDialog').addEventListener('cancel',()=>{saveDraft();});
+$('editorForm').addEventListener('input',()=>{editorDirty=true;clearTimeout(draftTimer);draftTimer=setTimeout(saveDraft,400);});
+document.querySelectorAll('.template').forEach(el=>el.addEventListener('click',()=>{template=el.dataset.template;editorDirty=true;updateTemplates();}));
+document.querySelectorAll('.close-editor').forEach(el=>el.addEventListener('click',()=>{saveDraft();$('editorDialog').close();}));
 $('createBtn').addEventListener('click',()=>openEditor(personal?'edit':'create'));
 $('myNav').addEventListener('click',()=>{if(personal){$('search').value='';cluster='all';applyFilters();selectNode(personal);}else openEditor();});
 $('exploreNav').addEventListener('click',()=>{$('search').value='';setCluster('all');$('exploreNav').classList.add('active');$('myNav').classList.remove('active');});
 $('search').addEventListener('input',applyFilters);
 $('search').addEventListener('focus',()=>{if($('search').value.trim())applyFilters();});
-$('search').addEventListener('keydown',e=>{if(e.key==='Enter'){const first=filterNodes(nodes,{query:$('search').value,cluster})[0];if(first){selectNode(first);$('searchResults').hidden=true;$('search').blur();}}if(e.key==='Escape'){$('searchResults').hidden=true;$('search').blur();}});
+$('search').addEventListener('keydown',e=>{const results=[...$('searchResults').querySelectorAll('.search-result')];if(e.key==='ArrowDown'&&results.length){e.preventDefault();results[0].focus();return;}if(e.key==='Enter'){const first=filterNodes(nodes,{query:$('search').value,cluster})[0];if(first){selectNode(first);$('searchResults').hidden=true;$('search').blur();}}if(e.key==='Escape'){$('searchResults').hidden=true;$('search').blur();}});
+$('searchResults').addEventListener('keydown',e=>{const results=[...$('searchResults').querySelectorAll('.search-result')];if(!results.length)return;const index=results.indexOf(document.activeElement);if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const step=e.key==='ArrowDown'?1:-1;results[(index+step+results.length)%results.length].focus();}else if(e.key==='Escape'){e.preventDefault();$('searchResults').hidden=true;$('search').focus();}});
 document.addEventListener('pointerdown',e=>{if(!e.target.closest('.search-wrap'))$('searchResults').hidden=true;});
-document.addEventListener('keydown',e=>{if(e.key==='/'&&!spacesUI?.active&&!e.ctrlKey&&!e.metaKey&&!$('editorDialog').open&&!$('spaceDialog').open&&!$('accountDialog').open&&!/INPUT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();$('search').focus();}});
+document.addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||spacesUI?.active||$('editorDialog').open||$('spaceDialog').open||$('accountDialog').open||/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))return;if(e.key==='/'){e.preventDefault();$('search').focus();}else if(e.key==='v'||e.key==='V'){e.preventDefault();setView(viewMode==='map'?'list':'map',{focus:true});}});
 $('wanderBtn').addEventListener('click',()=>{const candidates=filterNodes(nodes,{cluster}).filter(n=>n.id!==selected?.id);if(candidates.length)selectNode(candidates[Math.floor(Math.random()*candidates.length)]);});
 $('rotateBtn').classList.toggle('active',autoRotate);
 function updateRotation(){const label=autoRotate?'暂停自动旋转':'开启自动旋转';$('rotateBtn').classList.toggle('active',autoRotate);$('rotateBtn').setAttribute('aria-label',label);$('rotateBtn').title=label;universe?.setAutoRotate(autoRotate);}
@@ -346,13 +424,15 @@ $('rotateBtn').addEventListener('click',()=>{autoRotate=!autoRotate;updateRotati
 $('zoomIn').addEventListener('click',()=>universe?.zoom(1));
 $('zoomOut').addEventListener('click',()=>universe?.zoom(-1));
 $('resetBtn').addEventListener('click',()=>{$('search').value='';setCluster('all');});
+$('viewToggle').addEventListener('click',()=>{if(!universe){notify('此设备暂时无法显示三维星图，可以先在列表里浏览。');return;}setView(viewMode==='map'?'list':'map',{focus:true});});
+$('listBackToMap').addEventListener('click',()=>{if(!universe){notify('此设备暂时无法显示三维星图，可以先在列表里浏览。');return;}setView('map',{focus:true});});
+document.querySelector('.skip-link').addEventListener('click',e=>{e.preventDefault();setView('list',{focus:true});});
 $('closeSpace').addEventListener('click',()=>$('spaceDialog').close());
 $('spaceDialog').addEventListener('close',()=>{if(!$('spaceDialog').open){spaceGeneration++;$('spaceFrame').srcdoc='';}});
 for(const dialog of [$('editorDialog'),$('spaceDialog'),$('accountDialog')])dialog.addEventListener('click',e=>{if(e.target===dialog){const r=dialog.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close();}});
-function renderFallback(list){const box=$('fallbackNodes');box.replaceChildren();list.forEach(n=>box.append(button(n.name,'',()=>selectNode(n,false))));}
 try{universe=createUniverse($('universe'),{nodes,clusters,onSelect:n=>spacesUI?.galaxy?spacesUI.go(n.id):selectNode(n),onHover:(n,p)=>{const box=$('hoverCard');box.hidden=!n||Boolean(spacesUI?.active);if(n){box.replaceChildren(text('span',n.name),text('small',`${n.owner} · 点击进入星系`));box.style.left=`${Math.min(p.x+18,innerWidth-210)}px`;box.style.top=`${Math.min(p.y+18,innerHeight-100)}px`;}}});updateRotation();}
-catch(err){console.error('Starfield scene unavailable',err);$('fallback').hidden=false;renderFallback(nodes);}
-renderClusters();selected=demoNodes.find(n=>n.featured)||demoNodes[0];renderDetail();applyFilters();
+catch(err){console.error('Starfield scene unavailable',err);setView('list');}
+renderClusters();selected=demoNodes.find(n=>n.featured)||demoNodes[0];renderDetail();applyFilters();if(universe)setView(storedView());
 spacesUI=createSpaceUI({account,notify,demoSpaces,panels,onDeleted:result=>{publicGeneration++;spaceGeneration++;const previous=personal?.id;account.node=result.node;personal=result.node;publicNodes=publicNodes.filter(n=>n.id!==previous);if(personal)publicNodes.push(asSummary(personal));rebuildNodes();renderAccount();},legacyHtml:templateHtml,login:()=>openAccount(),enterMap:(list,id)=>{if(!worldView)worldView=universe?.getView();if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=id;universe?.setNodes(list);universe?.setFilter(null);if(mapViews.has(id))universe?.setView(mapViews.get(id));else universe?.reset();},leaveMap:()=>{if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=null;universe?.setNodes(nodes);applyFilters();if(worldView){universe?.setView(worldView);worldView=null;}}});
 if(location.hash.startsWith('#space/d-'))spacesUI.ready();
 renderAccount();connectAccounts();loadPublicNodes();
