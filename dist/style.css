@@ -120,3 +120,10 @@ body.list-view #universe,body.list-view .vignette,body.list-view .map-caption,bo
 .sp-refs-pick:hover{background:#b1caff12}
 @media(max-width:1100px){.sp-refs{width:236px;right:18px}}
 @media(max-width:700px){.sp-refs{left:14px;right:14px;bottom:calc(58px + env(safe-area-inset-bottom));width:auto;max-height:38vh;padding:12px 14px}.sp-refs-input{font-size:16px}}
+
+/* 作品类型筛选：只在「作品」范围里出现。 */
+.work-kinds{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.work-kinds[hidden]{display:none}
+.work-kind{min-height:32px;padding:0 12px;font-size:12px;letter-spacing:.04em;color:var(--muted)}
+.work-kind.active{color:var(--ice);border-color:rgba(150,205,255,.45);background:rgba(70,120,190,.18)}
+@media (max-width:700px){.work-kind{min-height:40px;font-size:13px;padding:0 14px}}

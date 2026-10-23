@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { worksSummary, workCardLabel, workPreview } from '../dist/view-state.js';
+import { worksSummary, workCardLabel, workPreview, WORK_KINDS, normalizeWorkKind, workKindLabel } from '../dist/view-state.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const read = (name) => fs.readFileSync(path.join(ROOT, 'dist', name), 'utf8');
@@ -40,7 +40,8 @@ test('the list header offers a works scope next to all and mine', () => {
 
 test('app.js fetches the gallery once and opens spaces from the cards', () => {
   const app = read('app.js');
-  assert.match(app, /fetch\('\/api\/gallery\?limit=20'/);
+  assert.match(app, /\/api\/gallery\?limit=20\$\{query\}/);
+  assert.match(app, /const query = worksKind \? `&kind=\$\{encodeURIComponent\(worksKind\)\}` : ''/);
   assert.match(app, /worksToken/);
   assert.match(app, /spacesUI\.go\(space\.id\)/);
   assert.match(app, /listScope === 'works' \? '最近作品'/);
@@ -64,4 +65,33 @@ test('work cards reuse the list grid and clamp the preview', () => {
   const app = read('app.js');
   assert.match(app, /const card = button\('', 'star-card work-card'/);
   assert.match(app, /card\.setAttribute\('aria-label', workCardLabel\(space\)\)/);
+});
+
+
+test('work kinds normalise to the four content kinds', () => {
+  assert.deepEqual(WORK_KINDS.map(item => item.kind), ['', 'book', 'writing', 'drawing', 'html']);
+  assert.equal(normalizeWorkKind('book'), 'book');
+  assert.equal(normalizeWorkKind('nope'), '');
+  assert.equal(normalizeWorkKind(undefined), '');
+  assert.equal(workKindLabel('html'), '互动页面');
+  assert.equal(workKindLabel(''), '全部');
+});
+
+test('the works scope can be narrowed to one kind', () => {
+  const html = read('index.html');
+  const chips = html.slice(html.indexOf('id="workKinds"'), html.indexOf('recentStrip'));
+  assert.match(chips, /role="group" aria-label="作品类型"/);
+  for (const kind of ['book', 'writing', 'drawing', 'html']) {
+    assert.match(chips, new RegExp('data-kind="' + kind + '"'));
+  }
+  const app = read('app.js');
+  assert.match(app, /let works=null, worksLoading=false, worksToken=0, worksKind=''/);
+  assert.match(app, /function setWorksKind\(kind\) \{/);
+  assert.match(app, /normalizeWorkKind\(chip\.dataset\.kind\) === worksKind/);
+  assert.match(app, /\$\('workKinds'\)\.hidden = listScope !== 'works';/);
+  assert.match(app, /还没有公开的\$\{label\}/);
+  const css = read('style.css');
+  assert.match(css, /\.work-kinds\{display:flex/);
+  assert.match(css, /\.work-kinds\[hidden\]\{display:none\}/);
+  assert.match(css, /\.work-kind\.active/);
 });

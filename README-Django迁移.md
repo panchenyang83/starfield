@@ -24,6 +24,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 6 | `feature/discovery` | 发现路径：`GET /api/search`（星系 + 公开空间）、列表页「最近点亮」与「全部 / 我的」、游客默认列表 / 登录默认星图、`?view=` 链接 | 已提交 PR |
 | 7 | `feature/works` | 作品流：`GET /api/gallery`（公开的文案 / 画稿 / 互动页面 / 笔记）、列表页第三个范围「作品」 | 已提交 PR |
 | 8 | `feature/edges` | 显式引用边：`edges` 表与三个端点，空间页底部的「引用 / 被引用」面板与按搜索挑选目标 | 已提交 PR（#14） |
+| 9 | `feature/pilot` | 书房试点：`seed_demo` 把一间带 5 篇阅读笔记的示例书房写进数据库（与真实内容同路径、同权限），作品范围加类型筛选 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -52,6 +53,8 @@ api/spaces.py                    空间树与可见性
 api/search.py                    公开搜索：星系摘要 + 可见空间（递归 CTE 判可见）
 api/gallery.py                   公开作品流：可见空间里最近的四类内容
 api/edges.py                     显式引用边：列出、添加、移除；可见性沿用 spaces.allowed
+api/demo_notes.py                示例阅读笔记（生成无外链的独立 HTML 页）
+api/management/commands/seed_demo.py  把示例书房写进数据库（幂等，--reset 重建）
 api/files.py                     分片上传、磁盘配额、文件读取
 api/deletion.py                  删除预览与级联删除
 api/views.py                     路由与响应，含静态预览、并发闸门与超时
@@ -235,6 +238,30 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
   可点开被引用的空间，主人可移除（先 `confirm`，`DELETE` 带空 body 以通过统一的正文校验）。
 - **已知边界**：引用不跨账号共享语义（`owner_id` 是写引用的人）；目前不做「引用审批」或
   「双向确认」，也不计算引用计数排名 —— 先把关系写下来，排序留给后续。
+
+## 试点：一间可读的书房（阶段 9）
+
+「作品」范围解决了「有新内容可读」，但新访客第一次打开站点时目录是空的。阶段 9 用一个
+管理命令把一间真实的示例书房写进数据库，让搜索、作品流与书房阅读在空站点上就有内容可走：
+
+    .venv/bin/python manage.py seed_demo --password '换成自己的口令'
+
+它走的是和普通用户完全相同的路径（`spaces.create`、`Files.start → chunk → complete`），
+所以配额、可见性、文件读取与真实内容没有区别：
+
+- 一个演示账号（默认 `starfield_demo`，可用 `--owner` 改名），一个主星系「夜读的星图」；
+- 一间公开书房「夜读书房 · 阅读笔记」，默认 5 篇独立 HTML 阅读笔记（`--notes N` 控制）；
+- 一篇公开文案「读完一章之后只留一句话」，用来演示 `writing` 的正文搜索；
+- 一间私有书房与一本私有笔记：访客 404、也不出现在作品流里（可见性边界不是靠前端藏）。
+
+命令是幂等的：已有演示书房时只提示，加 `--reset` 才先清空演示账号的空间与文件再重建
+（账号行保留、口令刷新；清理走真实删除路径）。省略 `--password` 会生成随机口令并只打印一次。
+
+上机建议：先在本地或预发跑一次看观感，再在生产执行；若 `starfield_demo` 已被真实用户注册，
+用 `--owner` 换名。要撤下就把那间书房按空间删除流程清掉，命令不会自动回收。
+
+前端配套：列表页「作品」范围上方是类型筛选（全部 / 笔记 / 文案 / 画稿 / 互动页面），
+请求走 `GET /api/gallery?kind=`，不做本地过滤 —— 可见性与排序都以服务端为准。
 
 ## 性能与维护（阶段 4c）
 
@@ -569,6 +596,8 @@ starfield-maintain.timer`。
 - `tests/test_gallery_django.py`：作品流的七条契约——公开文案上榜且带预览、私有链不上榜、
   `study` 不算作品而 `drawing` 预览为空、`kind` 过滤与非法值 400、`limit` 边界与截断标记、
   最新在前（显式改写 `created_at`）、非 GET 405。
+- `tests/test_seed_demo.py`：示例书房七条契约——建出的书目与文件对得上、重复执行不增行、
+  `--reset` 重建、`--notes` 限量、匿名能读作品流/搜索/书房/文件、私有书房与私有笔记对访客 404。
 - `tests/test_edges_django.py`：引用边的十条契约——添加后两端都看得到、重复 409、自引用 400、
   非主人 403、私有目标对他人 404、未知/畸形 id 400 与 404、`label` 边界、匿名可读公开空间的
   引用而私有空间 404、移除后列表清空且再删 404、删空间级联清掉引用。
@@ -581,7 +610,7 @@ starfield-maintain.timer`。
 CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
 `django` job 安装 `requirements.txt` 后依次运行 `manage.py check`、migration 漂移
 检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、缓存与限流用例、
-真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例，以及搜索、作品流与引用边的用例
+真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例，以及搜索、作品流、引用边与示例书房的用例
 （`pip install fakeredis lupa`，仅该步骤安装）、
 两个真实 HTTP 服务器共享一套 Redis 租约的用例与 `serve.py --dev` 入口用例、
 部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本用例、`starfield/serve.py` 的
