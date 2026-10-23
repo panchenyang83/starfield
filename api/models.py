@@ -129,6 +129,27 @@ class SpaceUpload(models.Model):
         ]
 
 
+class Edge(models.Model):
+    """One space referencing another; owned by the space owner who stated it."""
+    id = models.TextField(primary_key=True)
+    owner = models.ForeignKey(User, on_delete=models.CASCADE, db_column="owner_id", db_index=False)
+    source = models.ForeignKey(Space, on_delete=models.CASCADE, db_column="source_id",
+                               db_index=False, related_name="outgoing_edges")
+    target = models.ForeignKey(Space, on_delete=models.CASCADE, db_column="target_id",
+                               db_index=False, related_name="incoming_edges")
+    label = models.TextField(default="", db_default="")
+    created_at = models.IntegerField()
+
+    class Meta:
+        db_table = "edges"
+        indexes = [
+            models.Index(fields=["source"], name="edges_source"),
+            models.Index(fields=["target"], name="edges_target"),
+        ]
+        constraints = [models.UniqueConstraint(fields=["owner", "source", "target"],
+                                               name="edges_unique")]
+
+
 class FileGC(models.Model):
     name = models.TextField(primary_key=True)
 

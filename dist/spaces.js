@@ -61,6 +61,87 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     const measure=()=>stage.style.setProperty('--sp-top-height',`${top.getBoundingClientRect().height}px`);
     measure();headerObserver=new ResizeObserver(measure);headerObserver.observe(top);
   }
+  // References: an edge is a statement, unlike the map's guessed proximity.
+  async function renderReferences(space){
+    if(space.demo||!String(space.id).startsWith('s-'))return;
+    const section=node('section','','sp-refs');section.id='spReferences';
+    section.setAttribute('aria-labelledby','spRefsTitle');
+    const head=node('header','','sp-refs-head');
+    head.append(node('h2','引用','sp-refs-title'));head.firstChild.id='spRefsTitle';
+    const count=node('span','','sp-refs-count');head.append(count);
+    if(space.own)head.append(button('＋ 引用',()=>pickReference(space,load),'sp-refs-add'));
+    const body=node('div','','sp-refs-body');
+    section.append(head,body);stage.append(section);
+    function group(title,items,side){
+      const box=node('div','','sp-refs-group');box.append(node('h3',title,'sp-refs-label'));
+      if(!items.length){box.append(node('p','暂无','sp-refs-none'));return box;}
+      const list=node('ul','','sp-refs-list');
+      for(const item of items){
+        const li=node('li','','sp-refs-item');
+        const open=button('',()=>go(item.space.id),'sp-refs-link');
+        const kind=SPACE_TYPES[item.space.kind]?.name||'空间';
+        open.append(node('strong',item.space.title),node('small',`${item.space.owner?'@ '+item.space.owner+' · ':''}${kind}`));
+        li.append(open);
+        if(item.label)li.append(node('p',item.label,'sp-refs-note'));
+        if(side==='outgoing'&&space.own)li.append(button('移除',()=>remove(item.id),'sp-refs-remove'));
+        list.append(li);
+      }
+      box.append(list);return box;
+    }
+    async function remove(id){
+      if(!confirm('移除这条引用？'))return;
+      try{await api(`/spaces/${space.id}/edges/${id}`,{method:'DELETE',body:{},csrf:true});await load();}
+      catch(error){notify(error.message);}
+    }
+    async function load(){
+      let result;
+      try{result=await api(`/spaces/${space.id}/edges`);}
+      catch(error){body.replaceChildren(node('p',error.message,'sp-refs-empty'));return;}
+      count.textContent=`${result.outgoing.length+result.incoming.length} 条`;
+      body.replaceChildren(group('此空间引用',result.outgoing,'outgoing'),group('被引用',result.incoming,'incoming'));
+      if(!result.outgoing.length&&!result.incoming.length)body.append(node('p',space.own?'还没有引用。引用一个公开空间，把它放进这条线索里。':'还没有引用。','sp-refs-empty'));
+    }
+    await load();
+  }
+
+  // Pick a public space by searching it, so citing never needs an id.
+  function pickReference(space,done){
+    const d=modal('引用一个空间');
+    const box=node('div','','sp-refs-picker');
+    const input=document.createElement('input');
+    input.type='search';input.className='sp-refs-input';input.placeholder='搜索公开星系、书房与文案';
+    input.setAttribute('aria-label','搜索要引用的空间');
+    const results=node('div','','sp-refs-results');results.setAttribute('aria-live','polite');
+    box.append(input,results);d.append(box);
+    let token=0,timer;
+    async function search(query){
+      const epoch=++token;
+      try{
+        const data=await api(`/search?q=${encodeURIComponent(query)}`);
+        if(epoch!==token)return;
+        results.replaceChildren();
+        const items=data.spaces.filter(item=>item.id!==space.id);
+        if(!items.length){results.append(node('p','没有找到可以引用的公开空间。','sp-refs-empty'));return;}
+        for(const item of items){
+          const pick=button('',()=>choose(item.id),'sp-refs-pick');
+          pick.append(node('strong',item.title),node('small',`@ ${item.owner} · ${item.kindLabel}`));
+          results.append(pick);
+        }
+      }catch(error){if(epoch===token)results.replaceChildren(node('p',error.message,'sp-refs-empty'));}
+    }
+    async function choose(id){
+      try{await api(`/spaces/${space.id}/edges`,{method:'POST',body:{to:id},csrf:true});d.close();await done();}
+      catch(error){notify(error.message);}
+    }
+    input.addEventListener('input',()=>{
+      const query=input.value.trim();clearTimeout(timer);++token;
+      if(!query){results.replaceChildren(node('p','输入关键词，从公开内容里挑选。','sp-refs-empty'));return;}
+      timer=setTimeout(()=>search(query),250);
+    });
+    results.append(node('p','输入关键词，从公开内容里挑选。','sp-refs-empty'));
+    input.focus();
+  }
+
   function modal(title){const d=document.createElement('dialog');d.className='sp-dialog';const h=node('header');h.append(node('h2',title),button('×',()=>d.close(),'sp-close'));d.append(h);document.body.append(d);d.addEventListener('close',()=>d.remove(),{once:true});d.showModal();return d;}
   function field(label,control){const e=node('label',undefined,'sp-field');e.append(node('span',label),control);return e;}
   function accessSelect(value='private'){const e=document.createElement('select');for(const [v,label]of[['private','仅自己可见'],['public','公开，任何访客可见']]){const o=node('option',label);o.value=v;e.append(o);}e.value=value;return e;}
@@ -155,6 +236,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
         }else{const f=frame();if(space.payload.html)f.srcdoc=space.payload.html;else f.src=`/api/files/${space.payload.fileId}`;stage.append(f);}
       }
       else {const f=frame();f.srcdoc=legacyHtml({name:space.title,owner:'星屿用户',bio:''},space.payload);stage.append(f);}
+      renderReferences(space);
     }catch(error){if(generation!==epoch)return;current=null;stage.replaceChildren();const box=node('div',undefined,'sp-loading');box.append(node('h2','暂时无法进入'),node('p',error.message),button('重试',route),button('返回星海',world),button('账号登录',()=>login()));stage.append(box);}
   }
   function renderGalaxy(space){

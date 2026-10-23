@@ -20,6 +20,8 @@ except ImportError:  # pragma: no cover - legacy CI runs without Django
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TABLES = ["users", "sessions", "nodes", "deleted_nodes", "rate_limits",
           "spaces", "space_files", "space_uploads", "file_gc"]
+# Tables the Django models added after the legacy DDL; migrations create them.
+LATER_TABLES = ["edges"]
 
 _workdir = pathlib.Path(tempfile.mkdtemp(dir=ROOT / "tests", prefix=".django-scaffold-"))
 atexit.register(lambda: shutil.rmtree(_workdir, ignore_errors=True))
@@ -85,7 +87,7 @@ class SchemaParityGuard(unittest.TestCase):
 
         tables = {model._meta.db_table for model in models.__dict__.values()
                   if isinstance(model, type) and getattr(model, "_meta", None)}
-        self.assertEqual(tables, set(TABLES))
+        self.assertEqual(tables, set(TABLES) | set(LATER_TABLES))
 
 
 def spaces_indexes(path):

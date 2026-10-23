@@ -18,6 +18,7 @@ from django.db import Error as DjangoDatabaseError
 from django.http import FileResponse, HttpResponse
 
 from . import deletion as deletion_service
+from . import edges as edge_service
 from . import files as file_service
 from . import gallery as gallery_service
 from . import search as search_service
@@ -225,6 +226,9 @@ def spaces_dispatch(request, target):
         if len(parts) == 2 and parts[0] == "spaces" and SID.fullmatch(parts[1]):
             return json_response(200, {"space": spaces_service.view(parts[1], viewer)})
         if (len(parts) == 3 and parts[0] == "spaces" and SID.fullmatch(parts[1])
+                and parts[2] == "edges"):
+            return json_response(200, edge_service.listing(parts[1], viewer))
+        if (len(parts) == 3 and parts[0] == "spaces" and SID.fullmatch(parts[1])
                 and parts[2] == "delete-preview"):
             if viewer is None:
                 raise APIError(401, "session", "请先登录。")
@@ -261,6 +265,13 @@ def spaces_dispatch(request, target):
     if len(parts) == 2 and parts[0] == "uploads" and FID.fullmatch(parts[1]) and method == "DELETE":
         files.cancel(owner, parts[1])
         return json_response(200, {"ok": True})
+    if (len(parts) == 3 and parts[0] == "spaces" and SID.fullmatch(parts[1])
+            and parts[2] == "edges" and method == "POST"):
+        return json_response(201, {"edge": edge_service.create(owner, parts[1], data)})
+    if (len(parts) == 4 and parts[0] == "spaces" and SID.fullmatch(parts[1])
+            and parts[2] == "edges" and edge_service.EID.fullmatch(parts[3])
+            and method == "DELETE"):
+        return json_response(200, edge_service.remove(owner, parts[1], parts[3]))
     if len(parts) == 2 and parts[0] == "spaces" and SID.fullmatch(parts[1]) and method == "DELETE":
         return json_response(200, deletion_service.NodeDeletion(files).delete(
             owner, parts[1], data.get("deleteToken")))

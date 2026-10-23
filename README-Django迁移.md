@@ -23,6 +23,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 5b+ | `feature/django-cache` | 复核修复：闸门在 Redis 故障时降级而不是全站 503；真 Lua 脚本测试与「缓存开启下的全量契约复跑」 | 已合并（#9） |
 | 6 | `feature/discovery` | 发现路径：`GET /api/search`（星系 + 公开空间）、列表页「最近点亮」与「全部 / 我的」、游客默认列表 / 登录默认星图、`?view=` 链接 | 已提交 PR |
 | 7 | `feature/works` | 作品流：`GET /api/gallery`（公开的文案 / 画稿 / 互动页面 / 笔记）、列表页第三个范围「作品」 | 已提交 PR |
+| 8 | `feature/edges` | 显式引用边：`edges` 表与三个端点，空间页底部的「引用 / 被引用」面板与按搜索挑选目标 | 已提交 PR（#14） |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -50,6 +51,7 @@ api/service.py                   账号、会话、星图存取
 api/spaces.py                    空间树与可见性
 api/search.py                    公开搜索：星系摘要 + 可见空间（递归 CTE 判可见）
 api/gallery.py                   公开作品流：可见空间里最近的四类内容
+api/edges.py                     显式引用边：列出、添加、移除；可见性沿用 spaces.allowed
 api/files.py                     分片上传、磁盘配额、文件读取
 api/deletion.py                  删除预览与级联删除
 api/views.py                     路由与响应，含静态预览、并发闸门与超时
@@ -144,6 +146,9 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
 - `GET /api/nodes`、`GET /api/nodes/<id>`、`PUT /api/me/node`
 - `GET /api/search?q=`（公开只读：星系摘要 + 整条链都公开的空间）
 - `GET /api/gallery?kind=&limit=`（公开只读：最近的作品，最多 20 条）
+- `GET /api/spaces/<id>/edges`（列出该空间的引用与被引用，需有该空间可见权）
+- `POST /api/spaces/<id>/edges`（仅主人；`{"to":"s-…","label":"…"}`，重复 409）
+- `DELETE /api/spaces/<id>/edges/<edgeId>`（仅主人）
 - `GET /api/spaces/root/<nodeId>`、`GET /api/spaces/<spaceId>`、
   `GET /api/spaces/<spaceId>/delete-preview`
 - `POST /api/spaces/<spaceId>/children`、`PUT /api/spaces/<spaceId>`、
@@ -206,6 +211,31 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
   「最近点亮」横条隐藏，读取一次 `/api/gallery?limit=20` 并缓存；点卡片走
   `spacesUI.go(space.id)` 打开对应的空间。请求带序号，晚到的旧答案会被丢弃。
 - **没有新增渲染依赖**：仍然是原生 ES module，卡片复用 `.star-card` 的网格与键盘可达性。
+## 引用边：把「关系」写成一句话（阶段 8）
+
+星图上的连线来自「谁离谁近」的推测，读者无法据此判断两条内容真的相关。阶段 8 增加一张
+`edges` 表：主人可以主动声明「这个空间引用了那个空间」，并附一句不超过 40 字的说明。
+
+- **表结构**：`edges(id, owner_id, source_id, target_id, label, created_at)`，`owner_id` 外键到
+  `users`，`source_id` / `target_id` 外键到 `spaces`（`on_delete=CASCADE`，所以删空间会一并
+  清掉引用），索引 `edges_source` / `edges_target`，并有一条 `UNIQUE(owner_id, source_id, target_id)`
+  防止同一主人重复引用同一对空间。迁移是 `api/migrations/0004_edge.py`。
+- **读取** `GET /api/spaces/<id>/edges`：先过 `spaces.allowed`（没有可见权一律 404，和空间本身
+  泄露的边界一致），再各取该空间作为源、作为目标的最近 100 条，返回
+  `{"outgoing":[…],"incoming":[…],"own":bool}`。单侧条目在返回前过滤：目标/来源不是
+  `public` 且不是这次请求者自己的引用，直接不出现 —— 引用不能变成绕过可见性的侧信道。
+  每条带 `id / label / createdAt` 与被引用空间的名片（`id / title / kind / visibility / owner`）。
+- **添加** `POST /api/spaces/<id>/edges`：只有空间主人能写（403『只有空间主人可以添加引用。』），
+  `to` 必须是合法空间 id 且不能是自己（400『不能引用空间本身。』），并且必须有目标的可见权
+  （否则 404，不说「存在但你看不到」）。重复引用由唯一约束落成 409『这个引用已经存在。』。
+  该路由在 `spaces/` 前缀下，因此和其他写请求一样受共享闸门与保存额度约束。
+- **移除** `DELETE /api/spaces/<id>/edges/<edgeId>`：只查 `id + source_id`，非主人 403，不存在 404。
+- **界面**：空间页右下角固定一块「引用」卡片。主人有「＋ 引用」按钮：弹窗里搜索公开空间
+  （复用 `/api/search`，250 ms 防抖并丢弃过期响应），点一条即写入，不需要手抄 id。每条引用
+  可点开被引用的空间，主人可移除（先 `confirm`，`DELETE` 带空 body 以通过统一的正文校验）。
+- **已知边界**：引用不跨账号共享语义（`owner_id` 是写引用的人）；目前不做「引用审批」或
+  「双向确认」，也不计算引用计数排名 —— 先把关系写下来，排序留给后续。
+
 ## 性能与维护（阶段 4c）
 
 阶段 1 只复刻了旧库的 3 个索引（`sessions_user`、`spaces_parent`、`spaces` 上
@@ -539,6 +569,11 @@ starfield-maintain.timer`。
 - `tests/test_gallery_django.py`：作品流的七条契约——公开文案上榜且带预览、私有链不上榜、
   `study` 不算作品而 `drawing` 预览为空、`kind` 过滤与非法值 400、`limit` 边界与截断标记、
   最新在前（显式改写 `created_at`）、非 GET 405。
+- `tests/test_edges_django.py`：引用边的十条契约——添加后两端都看得到、重复 409、自引用 400、
+  非主人 403、私有目标对他人 404、未知/畸形 id 400 与 404、`label` 边界、匿名可读公开空间的
+  引用而私有空间 404、移除后列表清空且再删 404、删空间级联清掉引用。
+- `tests/edges.test.mjs`：引用面板的前端断言——只为真实空间渲染、归属者才看到添加/移除、
+  `DELETE` 带 body、挑选器有防抖与过期响应守卫、点条目调用 `go(space.id)`、手机断点单列。
 - `tests/test_backup_script.py`：`deploy/backup.sh` 用真实旧库跑一遍——副本可打开且数据完整、
   `0600`、`files/` 快照、按保留份数清理、库不存在时失败而不是写空副本。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
@@ -546,7 +581,7 @@ starfield-maintain.timer`。
 CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
 `django` job 安装 `requirements.txt` 后依次运行 `manage.py check`、migration 漂移
 检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、缓存与限流用例、
-真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例，以及搜索与作品流的用例
+真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例，以及搜索、作品流与引用边的用例
 （`pip install fakeredis lupa`，仅该步骤安装）、
 两个真实 HTTP 服务器共享一套 Redis 租约的用例与 `serve.py --dev` 入口用例、
 部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本用例、`starfield/serve.py` 的

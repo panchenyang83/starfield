@@ -10,9 +10,13 @@ def applied(database):
 
     Looking for api.0001_initial alone stopped being an answer once 0002 added
     the spaces indexes: a database faked into 0001 starts happily and then
-    fails at request time on the missing ON CONFLICT unique index.  The
-    migration plan is the authority, and any database this cannot inspect
-    (no file, no django_migrations) is reported as not ready.
+    fails at request time on the missing ON CONFLICT unique index.
+
+    Every recorded migration is compared, not just the plan for the current
+    leaf nodes: deleting a middle row (say 0003) leaves the later 0004 in
+    place, so Django's leaf-targeted plan is empty while the indexes that
+    0003 created are still missing.  Any database this cannot inspect (no
+    file, no django_migrations) is reported as not ready.
     """
     if not pathlib.Path(database).exists():
         return False
@@ -21,7 +25,8 @@ def applied(database):
 
     try:
         executor = MigrationExecutor(connections["default"])
-        pending = executor.migration_plan(executor.loader.graph.leaf_nodes())
+        applied = set(executor.loader.applied_migrations)
+        pending = [key for key in executor.loader.graph.nodes if key not in applied]
     except Exception:
         return False
     return not pending
