@@ -43,6 +43,24 @@ export function scopeSummary({ scope, count, clusterName = '', query = '' } = {}
   return parts.join(' · ');
 }
 
+// "作品" is the content scope:最新公开的文案、画稿、互动页面与笔记。
+export function worksSummary({ count = 0, kindLabel = '' } = {}) {
+  const base = `${count} 个作品`;
+  return kindLabel ? `${base} · 只看${kindLabel}` : base;
+}
+
+// One work card: what it is, whose it is, how it starts.
+export function workCardLabel(space = {}) {
+  const parts = [String(space.kindLabel ?? '空间'), String(space.title ?? '')];
+  if (space.owner) parts.push(`@ ${space.owner}`);
+  return parts.join('，');
+}
+
+// A card preview stays one short line, even when the writing is long.
+export function workPreview(space = {}) {
+  const text = String(space.preview ?? '').replace(/\s+/g, ' ').trim();
+  return text.length > 96 ? `${text.slice(0, 96)}…` : text;
+}
 // Everything setView() needs to keep the toggle button and both surfaces in sync.
 // "我的坐标" is the signed-in reader's own constellation, kept next to the list
 // so it is reachable without hunting for one star among hundreds.

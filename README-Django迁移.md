@@ -22,6 +22,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 5b | `feature/django-cache` | Redis 会话与星图缓存（墓碑 + 代际失效）、限流计数原子化 | 已合并（#9） |
 | 5b+ | `feature/django-cache` | 复核修复：闸门在 Redis 故障时降级而不是全站 503；真 Lua 脚本测试与「缓存开启下的全量契约复跑」 | 已合并（#9） |
 | 6 | `feature/discovery` | 发现路径：`GET /api/search`（星系 + 公开空间）、列表页「最近点亮」与「全部 / 我的」、游客默认列表 / 登录默认星图、`?view=` 链接 | 已提交 PR |
+| 7 | `feature/works` | 作品流：`GET /api/gallery`（公开的文案 / 画稿 / 互动页面 / 笔记）、列表页第三个范围「作品」 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -48,6 +49,7 @@ api/security.py                  scrypt、会话令牌、CSRF 派生（与旧库
 api/service.py                   账号、会话、星图存取
 api/spaces.py                    空间树与可见性
 api/search.py                    公开搜索：星系摘要 + 可见空间（递归 CTE 判可见）
+api/gallery.py                   公开作品流：可见空间里最近的四类内容
 api/files.py                     分片上传、磁盘配额、文件读取
 api/deletion.py                  删除预览与级联删除
 api/views.py                     路由与响应，含静态预览、并发闸门与超时
@@ -141,6 +143,7 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
 - `GET /api/session`
 - `GET /api/nodes`、`GET /api/nodes/<id>`、`PUT /api/me/node`
 - `GET /api/search?q=`（公开只读：星系摘要 + 整条链都公开的空间）
+- `GET /api/gallery?kind=&limit=`（公开只读：最近的作品，最多 20 条）
 - `GET /api/spaces/root/<nodeId>`、`GET /api/spaces/<spaceId>`、
   `GET /api/spaces/<spaceId>/delete-preview`
 - `POST /api/spaces/<spaceId>/children`、`PUT /api/spaces/<spaceId>`、
@@ -185,6 +188,24 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
 - **搜索框**：星系命中仍在内存里即时计算；空间与笔记命中走一次 `/api/search`
   （250 ms 防抖，响应带序号，过期答案直接丢弃），点结果调用 `spacesUI.go(id)` 打开空间。
 
+## 作品流：公开内容列表（阶段 7）
+
+星图与搜索都是以「星系」为单位的，而一个星系里的文案、画稿、互动页面与笔记才是真正
+被阅读的东西。阶段 7 增加一条纯内容的时间线，让不建星系的人也能先读到东西。
+
+- **`GET /api/gallery?kind=&limit=`**：匿名、只读、有界。`kind` 可选
+  `writing` / `drawing` / `html` / `book`，缺省表示四类都取；`limit` 缺省 12、允许 1–20，
+  非法值与不支持的 `kind` 都是 `400 code=gallery`（『只支持文案、画稿、互动页面与笔记。』/
+  『数量必须是 1 到 20 之间的整数。』）。返回 `{"spaces":[…],"truncated","kind"}`，
+  每条带 `id / ownerId / owner / kind / kindLabel / title / createdAt / preview`。
+- **可见性**：复用 `api/search.py` 的 `VISIBLE` 递归 CTE —— 根与整条链都 `public` 的空间
+  才会出现在这里，所以「私有星系下挂了公开文案」不会被列出来。
+- **预览**：`writing` 与 `book` 用 SQL 从 `payload.text` 取前 160 字（`json_valid` 保护
+  损坏行），其他类型返回空串；前端再压成一行、超过 96 字加省略号。
+- **列表页**：范围切换从「全部 / 我的」扩成「全部 / 我的 / 作品」。切到「作品」时
+  「最近点亮」横条隐藏，读取一次 `/api/gallery?limit=20` 并缓存；点卡片走
+  `spacesUI.go(space.id)` 打开对应的空间。请求带序号，晚到的旧答案会被丢弃。
+- **没有新增渲染依赖**：仍然是原生 ES module，卡片复用 `.star-card` 的网格与键盘可达性。
 ## 性能与维护（阶段 4c）
 
 阶段 1 只复刻了旧库的 3 个索引（`sessions_user`、`spaces_parent`、`spaces` 上
@@ -512,6 +533,12 @@ starfield-maintain.timer`。
   生产 `STARFIELD_ORIGIN`，验证命令行参数仍然生效：开发源能注册（201、Cookie 是
   `starfield_session=` 而不是 `__Host-`、不带 `Secure`）、缺 `Origin` 仍是 403
   origin、`/tools` 面板在开发模式下 200。
+- `tests/test_search_django.py`：公开搜索的六条契约——空/全空格/超长 400、匿名能搜到公开
+  星系、公开空间命中而私有空间与「私有链下的公开空间」都不命中、正文命中、`LIKE` 转义、
+  非 GET 405。
+- `tests/test_gallery_django.py`：作品流的七条契约——公开文案上榜且带预览、私有链不上榜、
+  `study` 不算作品而 `drawing` 预览为空、`kind` 过滤与非法值 400、`limit` 边界与截断标记、
+  最新在前（显式改写 `created_at`）、非 GET 405。
 - `tests/test_backup_script.py`：`deploy/backup.sh` 用真实旧库跑一遍——副本可打开且数据完整、
   `0600`、`files/` 快照、按保留份数清理、库不存在时失败而不是写空副本。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
@@ -519,7 +546,7 @@ starfield-maintain.timer`。
 CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
 `django` job 安装 `requirements.txt` 后依次运行 `manage.py check`、migration 漂移
 检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、缓存与限流用例、
-真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例
+真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例，以及搜索与作品流的用例
 （`pip install fakeredis lupa`，仅该步骤安装）、
 两个真实 HTTP 服务器共享一套 Redis 租约的用例与 `serve.py --dev` 入口用例、
 部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本用例、`starfield/serve.py` 的

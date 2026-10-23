@@ -57,6 +57,12 @@
 .star-card-tag{color:var(--ice);font-size:10px;border:1px solid #99caff33;border-radius:10px;padding:2px 8px}
 .star-card-kind{color:var(--gold);font-size:10px}
 .star-card-count{color:var(--muted);font-size:10px;white-space:nowrap}
+.work-card{grid-template-columns:1fr;grid-template-areas:"head" "name" "bio";row-gap:5px}
+.work-card-head{grid-area:head;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.work-card-kind{color:var(--gold);font-size:10px;letter-spacing:1px}
+.work-card-owner{color:var(--muted);font-size:10px}
+.work-card .star-card-name{grid-area:name}
+.work-card .star-card-bio{grid-area:bio}
 .star-list-empty{margin:0;padding:28px 4px;color:var(--muted);font-size:12px}
 body.list-view #universe,body.list-view .vignette,body.list-view .map-caption,body.list-view .map-crosshair,body.list-view #hoverCard,body.list-view .map-controls,body.list-view .gesture-guide{visibility:hidden}
 @media(min-width:1600px){.star-list{left:340px;right:390px;top:200px}}

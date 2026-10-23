@@ -21,6 +21,7 @@ let accountReady=false, accountBusy=false, authMode='login', afterAuthAction=nul
 let editorRevision=null, editorOwner=null, saving=false, conflict=false, fileReading=false, editorGeneration=0, accountProblem='';
 let viewMode='map', lastFiltered=[], editorDirty=false, draftTimer;
 let listScope='all', viewExplicit=false, searchToken=0, searchTimer, searchSpacesBox=null;
+let works=null, worksLoading=false, worksToken=0;
 const text = (tag, content, className) => { const el = document.createElement(tag); el.textContent = content; if (className) el.className = className; return el; };
 const button = (content, className, action) => { const el = text('button', content, className); el.type = 'button'; el.addEventListener('click', action); return el; };
 const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -153,7 +154,7 @@ function renderRecent(list) {
   const strip = $('recentStrip'), cards = $('recentCards');
   // Demo profiles are always present, so "recently lit" only means real
   // accounts, kept in the newest-first order /api/nodes returned.
-  const recent = listScope === 'mine' ? [] : list.filter(n => !demoNodes.some(d => d.id === n.id)).slice(0, 5);
+  const recent = listScope === 'mine' || listScope === 'works' ? [] : list.filter(n => !demoNodes.some(d => d.id === n.id)).slice(0, 5);
   strip.hidden = !recent.length;
   cards.replaceChildren();
   recent.forEach(n => { const row = text('div', '', 'recent-row'); row.setAttribute('role', 'listitem'); row.append(makeCard(n, 'star-card recent-card')); cards.append(row); });
@@ -166,25 +167,72 @@ function renderMySeat() {
   $('mySeatMeta').textContent = info.meta;
 }
 function setScope(scope) {
-  listScope = scope === 'mine' ? 'mine' : 'all';
-  $('scopeAll').classList.toggle('active', listScope === 'all');
-  $('scopeAll').setAttribute('aria-pressed', String(listScope === 'all'));
-  $('scopeMine').classList.toggle('active', listScope === 'mine');
-  $('scopeMine').setAttribute('aria-pressed', String(listScope === 'mine'));
+  listScope = ['mine','works'].includes(scope) ? scope : 'all';
+  for (const name of ['scopeAll','scopeMine','scopeWorks']) {
+    const on = (name === 'scopeAll' && listScope === 'all') || (name === 'scopeMine' && listScope === 'mine') || (name === 'scopeWorks' && listScope === 'works');
+    $(name).classList.toggle('active', on);
+    $(name).setAttribute('aria-pressed', String(on));
+  }
   if (listScope === 'mine' && !account.user) notify('登录后可以在这里整理自己的星系。');
   renderList(lastFiltered);
 }
+
+// One work card: a button, so it is reachable by keyboard like the galaxy cards.
+function makeWorkCard(space) {
+  const card = button('', 'star-card work-card', () => spacesUI.go(space.id));
+  card.dataset.spaceId = space.id;
+  card.setAttribute('aria-label', workCardLabel(space));
+  const head = text('span', '', 'work-card-head');
+  head.append(text('span', space.kindLabel || '空间', 'work-card-kind'), text('span', `@ ${space.owner}`, 'work-card-owner'));
+  card.append(head, text('span', space.title || '无题', 'star-card-name'));
+  const preview = workPreview(space);
+  card.append(text('span', preview || '这个作品没有文字摘要。', 'star-card-bio'));
+  return card;
+}
+
+// The works feed is fetched once per visit and reused; a late answer from an
+// older activation is dropped by comparing the token.
+function paintWorks(error) {
+  const box = $('fallbackNodes'); box.replaceChildren();
+  if (error) { box.append(text('p', error, 'star-list-empty')); return; }
+  if (!works) { box.append(text('p', '正在读取最近作品…', 'star-list-empty')); return; }
+  if (!works.length) { box.append(text('p', '还没有公开的作品。打开一本书房，写下第一段。', 'star-list-empty')); return; }
+  works.forEach(space => { const row = text('div', '', 'star-card-row'); row.setAttribute('role', 'listitem'); row.append(makeWorkCard(space)); box.append(row); });
+  $('listSummary').textContent = worksSummary({ count: works.length });
+}
+
+async function loadWorks() {
+  if (worksLoading) return;
+  worksLoading = true;
+  const token = ++worksToken;
+  try {
+    const response = await fetch('/api/gallery?limit=20', { headers: { Accept: 'application/json' } });
+    if (!response.ok) throw new Error('作品暂时读取不到。');
+    const body = await response.json();
+    if (token !== worksToken) return;
+    works = body.spaces || [];
+    if (listScope === 'works') paintWorks();
+  } catch (error) {
+    if (token === worksToken && listScope === 'works') paintWorks('作品暂时读取不到，请稍后再试。');
+  } finally {
+    worksLoading = false;
+  }
+}
+
 function renderList(list) {
   lastFiltered = list;
   const item = clusters.find(c => c.id === cluster);
   const visible = listScope === 'mine' ? list.filter(isOwn) : list;
-  $('listTitle').textContent = listScope === 'mine' ? '我的星系' : item ? `${item.name}星团` : '全部星海';
-  $('listSummary').textContent = universe
-    ? scopeSummary({scope:listScope, count:visible.length, clusterName:item ? item.name : '', query:$('search').value.trim()})
-    : `${visible.length} 个星系 · 此设备暂时无法显示三维星图，已停在列表视图`;
+  $('listTitle').textContent = listScope === 'mine' ? '我的星系' : listScope === 'works' ? '最近作品' : item ? `${item.name}星团` : '全部星海';
+  $('listSummary').textContent = listScope === 'works'
+    ? (works ? worksSummary({ count: works.length }) : '正在读取最近作品…')
+    : universe
+      ? scopeSummary({scope:listScope, count:visible.length, clusterName:item ? item.name : '', query:$('search').value.trim()})
+      : `${visible.length} 个星系 · 此设备暂时无法显示三维星图，已停在列表视图`;
   renderRecent(list);
   renderMySeat();
   const box = $('fallbackNodes'); box.replaceChildren();
+  if (listScope === 'works') { paintWorks(); if (!works) loadWorks(); return; }
   if (listScope === 'mine' && !account.user) { box.append(text('p','登录后可以在这里整理自己的星系。','star-list-empty')); return; }
   if (!visible.length) { box.append(text('p','没有找到符合条件的星系。试试清空搜索，或切回“全部”。','star-list-empty')); return; }
   visible.forEach(n => { const row = text('div','','star-card-row'); row.setAttribute('role','listitem'); row.append(makeCard(n)); box.append(row); });
