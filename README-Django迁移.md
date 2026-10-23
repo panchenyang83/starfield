@@ -6,17 +6,21 @@
 
 ## 状态
 
+阶段 1–5b 已全部合并到 `main`：合并后 `main` 指向 `7253799`（tree `6e51e21b`，332 个文件），
+CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实现暂留作回滚与契约对照，
+切换与回滚步骤见下文「部署」。
+
 | 阶段 | 分支 | 内容 | 状态 |
 | --- | --- | --- | --- |
-| 1 | `feature/django-scaffold` | 工程骨架、9 张表 models、初始 migration、CI | 已提交 PR |
-| 2 | `feature/django-accounts` | 账号、会话、星图接口迁到 ORM，旧新双跑同一套用例 | 已提交 PR |
-| 3 | `feature/django-spaces-files` | 空间、上传、文件、删除、静态预览迁移；systemd 切换 | 已提交 PR |
-| 4 | `feature/django-tools` | 并发闸门、读超时、慢请求防护；`/tools` 运维面板；旧库结构校验 | 已提交 PR |
-| 4b | `feature/django-tools` | 传输层对齐（HTTP/1.1、`Content-Length`、拒重复头）、`0002` 索引迁移、SECRET_KEY 托管、一键切换脚本 | 已提交 PR |
-| 4c | `feature/django-db-tuning` | `0003` 性能索引、SQLite PRAGMA 调优、星图列表批量化（N+1 → 2 次查询）、限流 upsert、`optimize_database` 维护命令 | 已提交 PR |
-| 5 | `feature/django-production` | gunicorn 多进程、Redis 共享闸门、Nginx 边缘限流与 `/tools` 拒绝、备份/维护 timer、安装脚本 | 已提交 PR |
-| 5b | `feature/django-cache` | Redis 会话与星图缓存（墓碑 + 代际失效）、限流计数原子化 | 已提交 PR |
-| 5b+ | `feature/django-cache` | 复核修复：闸门在 Redis 故障时降级而不是全站 503；真 Lua 脚本测试与「缓存开启下的全量契约复跑」 | 已提交 PR |
+| 1 | `feature/django-scaffold` | 工程骨架、9 张表 models、初始 migration、CI | 已合并（#3） |
+| 2 | `feature/django-accounts` | 账号、会话、星图接口迁到 ORM，旧新双跑同一套用例 | 已合并（#4） |
+| 3 | `feature/django-spaces-files` | 空间、上传、文件、删除、静态预览迁移；systemd 切换 | 已合并（#5） |
+| 4 | `feature/django-tools` | 并发闸门、读超时、慢请求防护；`/tools` 运维面板；旧库结构校验 | 已合并（#6） |
+| 4b | `feature/django-tools` | 传输层对齐（HTTP/1.1、`Content-Length`、拒重复头）、`0002` 索引迁移、SECRET_KEY 托管、一键切换脚本 | 已合并（#6） |
+| 4c | `feature/django-db-tuning` | `0003` 性能索引、SQLite PRAGMA 调优、星图列表批量化（N+1 → 2 次查询）、限流 upsert、`optimize_database` 维护命令 | 已合并（#7） |
+| 5 | `feature/django-production` | gunicorn 多进程、Redis 共享闸门、Nginx 边缘限流与 `/tools` 拒绝、备份/维护 timer、安装脚本 | 已合并（#8） |
+| 5b | `feature/django-cache` | Redis 会话与星图缓存（墓碑 + 代际失效）、限流计数原子化 | 已合并（#9） |
+| 5b+ | `feature/django-cache` | 复核修复：闸门在 Redis 故障时降级而不是全站 503；真 Lua 脚本测试与「缓存开启下的全量契约复跑」 | 已合并（#9） |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
