@@ -162,6 +162,39 @@ else
   warn "没看到 /tools 的拒绝规则（starfield-api.conf 提供 location ^~ /tools/ { return 404; }）"
 fi
 
+# --- 抗滥用：限流分档、慢速请求、扫描器与 robots ---------------------------
+# 这五项都在 starfield-limits / -proxy / -static 三份片段里；缺失不会让站点
+# 报错，只会让它更好被打，所以只 WARN。
+if has 'zone=starfield_auth' && has 'zone=starfield_expensive'; then
+  pass '限流分档齐全（api / auth / expensive / static）'
+else
+  warn '没看到 starfield_auth / starfield_expensive 限流 zone：确认 http { } 里 include 了 starfield-limits.conf'
+fi
+
+if has 'limit_req_status[[:space:]]+429'; then
+  pass '限流超限回 429（前端会退避重试，不会被当成后端过载）'
+else
+  warn 'limit_req_status 不是 429：超限回 503 会被误读成后端过载'
+fi
+
+if has 'client_header_timeout[[:space:]]+[0-9]+s'; then
+  pass '慢速请求头有时限（client_header_timeout）'
+else
+  warn '没有 client_header_timeout：慢速攻击可以一直占着连接'
+fi
+
+if has 'location[[:space:]]+=[[:space:]]+/robots\.txt'; then
+  pass 'robots.txt 由 nginx 直接返回（API 不在收录范围）'
+else
+  warn '没有 robots.txt 的 location：爬虫只能靠 UA 限速兜着'
+fi
+
+if has 'wp-admin'; then
+  pass '扫描器常见路径在 nginx 层直接 404'
+else
+  warn '没看到扫描器拦截规则（starfield-static.conf 提供）'
+fi
+
 echo
 printf 'SUMMARY: %d warn / %d fail\n' "$WARNED" "$FAILED"
 if [ "$FAILED" -gt 0 ]; then

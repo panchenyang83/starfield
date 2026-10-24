@@ -33,6 +33,8 @@ RUNBOOK = DEPLOY / "RUNBOOK.md"
 REDIS_CONF = DEPLOY / "redis-starfield.conf"
 NGINX_HTTP = DEPLOY / "nginx-http.conf"
 NGINX_API = DEPLOY / "nginx-api.conf"
+NGINX_PROXY = DEPLOY / "nginx-proxy.conf"
+NGINX_UPSTREAM = DEPLOY / "nginx-api-upstream.conf"
 NGINX_STATIC = DEPLOY / "nginx-static.conf"
 NGINX_TLS = DEPLOY / "nginx-tls.conf"
 NGINX_DOCTOR = DEPLOY / "nginx-doctor.sh"
@@ -230,17 +232,83 @@ class DeployUnitTests(unittest.TestCase):
 
     def test_nginx_limits_requests_before_django_sees_them(self):
         http = text(NGINX_HTTP)
-        self.assertIn("limit_req_zone $binary_remote_addr zone=starfield_api", http)
+        # Four separate buckets: a login flood must not starve plain reads,
+        # and a search flood must not starve either.
+        for zone, rate in (("starfield_api", "30r/s"), ("starfield_auth", "3r/s"),
+                           ("starfield_expensive", "5r/s"),
+                           ("starfield_static", "100r/s")):
+            with self.subTest(zone=zone):
+                self.assertIn("zone=%s:10m rate=%s" % (zone, rate), http)
         self.assertIn("limit_conn_zone $binary_remote_addr zone=starfield_conn", http)
         self.assertIn("server_tokens off", http)
+        # Slow-client timeouts: the stock 60s/75s values are enough to squat on
+        # the worker pool.
+        for directive in ("client_header_timeout 10s", "client_body_timeout 15s",
+                          "send_timeout 15s", "keepalive_timeout 20s",
+                          "reset_timedout_connection on",
+                          "large_client_header_buffers 4 8k"):
+            with self.subTest(directive=directive):
+                self.assertIn(directive, http)
+        # Known crawlers get one bucket at 1r/s, keyed so that ordinary
+        # browsers produce an empty key (nginx does not account empty keys).
+        self.assertIn("map $http_user_agent $starfield_crawler", http)
+        self.assertIn("map $starfield_crawler $starfield_crawler_key", http)
+
         api = text(NGINX_API)
-        self.assertIn("limit_req zone=starfield_api", api)
-        self.assertIn("limit_req_status 503", api)
-        self.assertIn("limit_conn starfield_conn", api)
-        self.assertIn("proxy_pass http://127.0.0.1:8091", api)
+        self.assertIn("limit_req zone=starfield_api burst=120 nodelay", api)
+        self.assertIn("limit_conn starfield_conn 20", api)
         self.assertIn("client_body_timeout 15s", api)
+        # /api/search and /api/gallery do the most work per request; they get
+        # their own bucket instead of the shared 30r/s.
+        self.assertIn("location ^~ /api/search {", api)
+        self.assertIn("location ^~ /api/gallery {", api)
+        self.assertIn("limit_req zone=starfield_expensive burst=10 nodelay", api)
+        self.assertIn("location ^~ /api/auth/ {", api)
+        self.assertIn("limit_req zone=starfield_auth burst=10 nodelay", api)
+        # A single download must not eat the whole uplink.
+        self.assertIn("location ^~ /api/files/ {", api)
+        self.assertIn("limit_rate 8m", api)
         self.assertIn('add_header Referrer-Policy "no-referrer" always', api)
         self.assertIn('add_header X-Frame-Options "DENY" always', api)
+
+        # The proxy target lives in one included fragment, so five locations
+        # cannot drift apart.
+        upstream = text(NGINX_UPSTREAM)
+        self.assertIn("proxy_pass http://127.0.0.1:8091", upstream)
+        self.assertIn("proxy_set_header X-Real-IP $remote_addr", upstream)
+        self.assertEqual(api.count("include /etc/nginx/snippets/starfield-api-upstream.conf;"), 5)
+
+        proxy = text(NGINX_PROXY)
+        # 429 says "too fast"; 503 would be read as "the backend is overloaded".
+        self.assertIn("limit_req_status 429", proxy)
+        self.assertIn("client_max_body_size 12m", proxy)
+        self.assertIn("proxy_max_temp_file_size 0", proxy)
+
+    def test_nginx_rejects_scanners_but_never_shadows_vendor(self):
+        body = text(NGINX_STATIC)
+        self.assertIn("if ($request_method !~ ^(GET|HEAD|POST|PUT|DELETE|OPTIONS)$)", body)
+        self.assertIn("return 405;", body)
+        # Dotfiles, script extensions and the usual PHP panels answer 404
+        # before any request reaches Django.
+        self.assertIn("php[0-9]*", body)
+        self.assertIn("wp-admin", body)
+        self.assertIn("location ~* (?:^|/)\\.(?!well-known/)[^/]+$ { return 404; }", body)
+        # importmap + pdf.js really live under /vendor/, so a scanner rule that
+        # swallowed it would break the reader.
+        for line in body.splitlines():
+            if "return 404;" in line and "location" in line:
+                self.assertNotIn("/vendor", line)
+        self.assertIn("root /var/www/starfield;", body)
+
+    def test_nginx_serves_a_robots_policy(self):
+        body = text(NGINX_STATIC)
+        self.assertIn("location = /robots.txt {", body)
+        self.assertIn("default_type text/plain;", body)
+        self.assertIn("User-agent: *", body)
+        self.assertIn("Allow: /", body)
+        for path in ("/api/auth/", "/api/spaces/", "/api/files/", "/tools"):
+            with self.subTest(path=path):
+                self.assertIn("Disallow: " + path, body)
 
     def test_nginx_denies_the_operator_panel(self):
         api = text(NGINX_API)
@@ -303,6 +371,10 @@ class DeployUnitTests(unittest.TestCase):
         self.assertIn("object-src 'none'", body)
         # The static fragment must never proxy: /api/ has its own location.
         self.assertNotIn("proxy_pass", body)
+        # Static assets carry no content hash, so revalidation is the caching story.
+        self.assertIn("open_file_cache max=1000 inactive=60s", body)
+        self.assertIn("sendfile on;", body)
+        self.assertIn("limit_req zone=starfield_static burst=300 nodelay", body)
 
     def test_the_journal_is_bounded_and_keeps_incident_lines(self):
         body = text(JOURNALD)
@@ -321,6 +393,11 @@ class DeployUnitTests(unittest.TestCase):
         self.assertIn("nginx-static.conf", body)
         self.assertIn("/etc/nginx/snippets/starfield-static.conf", body)
         self.assertIn("rollback_to_legacy.sh", body)
+        # The site needs three snippets from us: limits (http), proxy + api.
+        self.assertIn("/etc/nginx/snippets/starfield-proxy.conf", body)
+        self.assertIn("/etc/nginx/snippets/starfield-api-upstream.conf", body)
+        tail = body.split("cat <<'DONE'")[-1]
+        self.assertIn("starfield-proxy.conf", tail)
 
     def test_the_tls_snippet_turns_session_tickets_off(self):
         body = text(NGINX_TLS)
@@ -412,6 +489,11 @@ class DeployUnitTests(unittest.TestCase):
             "1.31.7",
             "ssl_session_cache shared:SSL:10m;\nssl_session_tickets off;\n"
             "server_tokens off;\nssl_protocols TLSv1.2 TLSv1.3;\n"
+            "client_header_timeout 10s;\nlimit_req_status 429;\n"
+            "limit_req_zone $binary_remote_addr zone=starfield_auth:10m rate=3r/s;\n"
+            "limit_req_zone $binary_remote_addr zone=starfield_expensive:10m rate=5r/s;\n"
+            "location ~* ^/(?:wp-admin|wp-login) { return 404; }\n"
+            "location = /robots.txt { return 200; }\n"
             "location ^~ /tools/ { return 404; }")
         self.assertEqual(code, 0, output)
         self.assertIn("PASS", output)
@@ -420,6 +502,15 @@ class DeployUnitTests(unittest.TestCase):
         code, output = self._run_doctor("1.26.3", "server_tokens off;", "--strict")
         self.assertEqual(code, 2, output)
         self.assertIn("FAIL", output)
+
+    def test_the_doctor_notices_a_site_without_the_abuse_snippets(self):
+        code, output = self._run_doctor(
+            "1.31.7",
+            "ssl_session_cache shared:SSL:10m;\nssl_session_tickets off;\n"
+            "server_tokens off;\nlocation ^~ /tools/ { return 404; }")
+        self.assertEqual(code, 1, output)
+        self.assertIn("robots.txt", output)
+        self.assertIn("限流分档", output)
 
     def test_the_doctor_treats_mtls_with_default_tickets_as_a_breach(self):
         code, output = self._run_doctor(

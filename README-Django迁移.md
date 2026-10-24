@@ -28,6 +28,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 10 | `feature/dive` | 进入/离开星系的俯冲动画（零依赖，在既有 RAF 里做）；结构化访问日志与 `X-Request-Id`；每分钟健康探针与可选告警钩子；备份 manifest（sha256）、`--verify` 恢复演练与异地副本 | 已提交 PR |
 | 11 | `feature/readyz` | `GET /api/readyz` 就绪探针（库可写 + 迁移/磁盘/上传目录/Redis）；回滚脚本、一页运维手册、静态站安全头、journald 上限 | 已提交 PR |
 | 12 | `feature/nginx-hardening` | nginx 版本基线与 CVE 体检（`starfield-nginx-doctor`）、关会话票据的 TLS 片段、安装脚本装并在装完体检、运维手册的补丁与回滚流程 | 已提交 PR（#19） |
+| 13 | `feature/abuse` | 边缘抗滥用：四档限流（api / auth / expensive / static）、慢速请求超时、扫描器与敏感路径 404、方法白名单、robots.txt、爬虫 1r/s、下载限速；超限从 503 改 429（前端会退避重试） | 已提交 PR（#20） |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -75,9 +76,11 @@ deploy/starfield-django.service  新的 systemd 单元（gunicorn，端口与旧
 deploy/install_django.sh         安装脚本：用户、目录、venv、单元、timer、Nginx 片段
 deploy/switch_to_django.sh       从旧单元切到新单元（带备份与自动回滚）
 deploy/rollback_to_legacy.sh     把 8091 交还给旧单元（数据库不回退）
-deploy/nginx-http.conf           http{} 片段：limit_req/limit_conn 两个 zone、server_tokens
-deploy/nginx-api.conf            server{} 片段：限流、转发头、拒绝 /tools
-deploy/nginx-static.conf        location / 片段：静态站安全头与 ETag 缓存
+deploy/nginx-http.conf           http{} 片段：四档 limit_req zone、爬虫 UA 档、慢速请求超时
+deploy/nginx-proxy.conf          server{} 片段：体积上限、429 语义、下载不落临时文件
+deploy/nginx-api.conf            server{} 片段：按路径分档限流、拒绝 /tools
+deploy/nginx-api-upstream.conf   location 片段：proxy_pass 与转发头（被上面五个 location include）
+deploy/nginx-static.conf         server{} 片段：静态站与安全头、扫描器 404、robots.txt
 deploy/nginx-tls.conf           server{} 片段：TLS 版本、会话缓存、关掉会话票据（CVE-2026-97629）
 deploy/nginx-doctor.sh          体检：版本基线 + 五个 CVE 的触发条件（只读，装到 /usr/local/sbin）
 deploy/backup.sh                 在线备份（sqlite3 backup API + files/ 硬链接快照）
@@ -561,7 +564,7 @@ Django 只提供 `/api`。把 SPA 改成 Django 模板会丢掉离线可用、�
 写 `/etc/starfield/starfield.env`（0600）；`--with-redis` 时装 `redis-server` 并生成
 独立实例的配置 `/etc/redis/starfield.conf`（`127.0.0.1:6380`、随机 `requirepass`、
 `maxmemory-policy noeviction`、不落盘）与单元 `redis-starfield.service`；把 7 个
-unit/timer 装进 `/etc/systemd/system` 并启用三个 timer；把四个 Nginx 片段复制到
+unit/timer 装进 `/etc/systemd/system` 并启用三个 timer；把六个 Nginx 片段复制到
 `/etc/nginx/snippets/`，把 `journald-starfield.conf` 放进
 `/etc/systemd/journald.conf.d/`（日志上限），把体检脚本装到
 `/usr/local/sbin/starfield-nginx-doctor` 并当场跑一次（有告警不中断安装），**不修改**
@@ -572,20 +575,22 @@ unit/timer 装进 `/etc/systemd/system` 并启用三个 timer；把四个 Nginx 
 `limits.conf` 放 `http{}`（也可直接放 `conf.d/`），`starfield-api.conf` 放
 `star.wmmath.xin` 的 `server{}`：
 
-    include /etc/nginx/snippets/starfield-limits.conf;   # http{}
-    include /etc/nginx/snippets/starfield-api.conf;      # server{}
-    include /etc/nginx/snippets/starfield-static.conf;   # server{}
-    include /etc/nginx/snippets/starfield-tls.conf;      # server{}，可选
+    include /etc/nginx/snippets/starfield-limits.conf;       # http{}
+    include /etc/nginx/snippets/starfield-proxy.conf;        # server{}
+    include /etc/nginx/snippets/starfield-api.conf;          # server{}
+    include /etc/nginx/snippets/starfield-static.conf;       # server{}
+    include /etc/nginx/snippets/starfield-tls.conf;          # server{}，可选
     nginx -t && systemctl reload nginx
 
 如果那个 `server{}` 里已经有 `location /`（默认站点常见），先删掉它：一个 server 里
 两个 `location /` 是配置错误，`nginx -t` 会直接失败。
 
-片段分工：`starfield-api.conf` 用 `limit_req`（每 IP 30r/s，burst 120）与
-`limit_conn`（每 IP 20 个连接）在 Django 之前挡住洪峰，超限回 503；补
-`X-Forwarded-For` 与安全响应头；把 `/tools` 整体 404。`starfield-static.conf` 管
-`/var/www/starfield` 的静态站：`Cache-Control: no-cache`（无内容哈希，靠 ETag 走 304）
-加上 HSTS / `nosniff` / `Referrer-Policy` / `X-Frame-Options` / CSP。
+片段分工：`starfield-api.conf` 按路径分档限流，并在 Django 之前挡住洪峰（细节见
+下面 2c）；`proxy_pass` 与 `X-Forwarded-For` 等转发头集中在
+`starfield-api-upstream.conf`，五个 location 都 include 同一份，改端口只改一处；
+`/tools` 整体 404。`starfield-static.conf` 管 `/var/www/starfield` 的静态站：
+`Cache-Control: no-cache`（无内容哈希，靠 ETag 走 304）加上 HSTS / `nosniff` /
+`Referrer-Policy` / `X-Frame-Options` / CSP，同时负责扫描器拦截与 `robots.txt`。
 `starfield-tls.conf` 是可选的一段 TLS 参数（TLSv1.2+、shared 会话缓存、
 `ssl_session_tickets off;`），不含证书路径。
 
@@ -605,6 +610,53 @@ njs、`aio on`、HTTP/3）我们的配置本来就不满足，只有 **CVE-2026-
 缓存，只损失一点 TLS 1.3 会话复用，功能不受影响。处置、升级与回滚步骤见
 `deploy/RUNBOOK.md` 第 7 节。
 
+
+### 2c. 抗滥用：分档限流、扫描器与 robots
+
+一道 30r/s 的限流对静态资源和登录接口是同一把尺子，可它们的成本差两个数量级。
+所以 `starfield-limits.conf` 声明了四个 zone，按路径分别套：
+
+| 路径 | zone | 速率 / burst | 为什么是这个数 |
+| --- | --- | --- | --- |
+| `/api/auth/` | `starfield_auth` | 3r/s，burst 10 | 每次注册/登录都要跑一遍 scrypt（N=32768），一个 IP 再多也没意义 |
+| `/api/search`、`/api/gallery` | `starfield_expensive` | 5r/s，burst 30 | 搜索走递归 CTE + `LIKE`，作品流要截断预览，都是读放大最重的两个端点 |
+| `/api/`（其余） | `starfield_api` | 30r/s，burst 120 | 正常页面一个来回十几个请求，留足余量 |
+| 静态资源 | `starfield_static` | 100r/s，burst 300 | 首屏要拉 vendor 里的 three.js 与 pdf.js，压太低等于打不开 |
+| 已知爬虫 UA | `starfield_crawler` | 1r/s，burst 5 | 见下 |
+
+**爬虫只降速、不封禁，也不误伤浏览器**：`$http_user_agent` 先经一段 `map` 归一成
+`""` 或 `1`，再过第二段 `map` 变成 `""` 或 `$binary_remote_addr`；键为空串时 nginx
+根本不记这笔账，所以普通 UA 完全不受这条规则影响。命中 `bot`/`spider`/`crawl`/
+`scrapy`/`python-requests`/`go-http-client`/`okhttp`/`headless` 的请求才按 IP 1r/s。
+这是选择「允许收录」而不是「全站禁止」的配套：既然公开内容欢迎被索引，就用低速档
+让它爬得下去又不吃掉应用配额。
+
+**超限回 429，不再回 503**：503 会被读成后端挂了，前端 `spaces.js` 原来只对 503 退避，
+现在 503 与 429 都退避、并且尊重 `Retry-After`（封顶 5 秒）；nginx 侧由
+`starfield-proxy.conf` 的 `limit_req_status 429` / `limit_conn_status 429` 统一给出。
+
+**慢速请求**：`client_header_timeout 10s`、`client_body_timeout 15s`、`send_timeout 15s`、
+`keepalive_timeout 20s`、`keepalive_requests 200`、`reset_timedout_connection on`，
+再加 `client_header_buffer_size 4k` 与 `large_client_header_buffers 4 8k`。
+慢速攻击靠的就是默认的 60s 超时和超长 header，这几条把每个连接的成本压到很低。
+
+**扫描器与敏感路径**：`starfield-static.conf` 里三条正则把点文件（但放行
+`/.well-known/`）、`.php/.env/.sql/.bak/.log/.yml` 之类后缀、以及 `wp-admin`、
+`wp-login`、`phpmyadmin`、`server-status`、`actuator`、`manager/html` 直接 404，
+方法不在 `GET|HEAD|POST|PUT|DELETE|OPTIONS` 里的一律 405。注意这些正则**故意不碰**
+`/vendor/`：那个目录不是第三方库的备份，而是 three.js 与 pdf.js 的实际资源路径，
+封掉它整个应用就打不开了（`tests/test_deploy_unit.py` 里有专门一行断言守着）。
+正则只写在 static 片段里也安全：`location ^~ /api/` 是前缀匹配且带 `^~`，
+优先级高于正则，API 不会被这些规则抢走。
+
+**robots.txt**：策略是「公开内容允许收录，接口与个人数据不收录」。`/robots.txt` 用
+`return 200` 直接下发一段文本（不落文件），`Disallow` 覆盖 `/api/auth/`、
+`/api/spaces/`、`/api/uploads/`、`/api/files/`、`/api/me/`、`/api/session`、
+`/api/readyz`、`/api/search` 与 `/tools`；星图与作品流这类公开页面保持 `Allow: /`。
+
+**体检**：`starfield-nginx-doctor` 会核对四档 zone 是否齐全、`limit_req_status 429`、
+`client_header_timeout`、`/robots.txt` 的 location 与 `wp-admin` 拦截，缺任何一项都
+给 WARN（不影响安装，但会出现在安装输出的末尾）。
 ### 3. 容量
 
 `starfield/gunicorn_conf.py` 从机器推导，也能用环境变量钉死：
@@ -704,13 +756,20 @@ starfield-maintain.timer`。
 - `tests/test_secret_key.py`：SECRET_KEY 的取值顺序（环境变量 → 指定文件 → `var/`
   下生成 0600 文件）、只读目录退回进程内随机值、源码里不再有公开默认常量。
 - `tests/test_deploy_unit.py`：单元、gunicorn 配置、切换/回滚脚本、安装脚本、备份/维护
-  timer、Redis 实例与两个 Nginx 片段的静态断言（端口 8091、`gthread`、`MemoryMax=50%`、
+  timer、Redis 实例与六个 Nginx 片段的静态断言（端口 8091、`gthread`、`MemoryMax=50%`、
   `/tools` 两条 `return 404`、`test -x gunicorn`、`verify` 早于 `migrate`、两个 timer 的
   `Persistent=true`），运维手册必须覆盖的症状清单（含 nginx 补丁一节）、静态站的
-  HSTS/CSP/无 `proxy_pass`、journald 的容量与速率上限、安装脚本会装静态片段、TLS 片段、
-  体检脚本与 journald 配置，外加 `bash -n` 语法检查。体检脚本本身在 CI 上用假 `nginx`
-  跑行为用例：未打补丁的版本要求补丁、打补丁的机器全 PASS、`--strict` 直接失败、
-  mTLS + 默认票据判为失败、没装 nginx 时 SKIP 并退出 0。
+  HSTS/CSP/无 `proxy_pass`、journald 的容量与速率上限、安装脚本会装全部片段、TLS 片段、
+  体检脚本与 journald 配置，外加 `bash -n` 语法检查。抗滥用部分逐条断言：四档 zone 的
+  速率、六条慢速超时、两段 UA `map`、`search`/`gallery`/`auth`/`files` 四个 location 各
+  挂自己的 zone、`include starfield-api-upstream.conf` 恰好 5 处、429 而非 503、下载限速
+  与 `proxy_max_temp_file_size 0`、扫描器正则存在且带 `return 404` 的 location 行里没有
+  `/vendor`、`robots.txt` 的 `Disallow` 清单、静态站 `open_file_cache`/`sendfile`。
+  体检脚本本身在 CI 上用假 `nginx` 跑行为用例：未打补丁的版本要求补丁、打补丁的机器
+  全 PASS、`--strict` 直接失败、mTLS + 默认票据判为失败、缺抗滥用片段时给 WARN、
+  没装 nginx 时 SKIP 并退出 0。
+- `tests/retry.test.mjs`：前端退避语义——429 的 `Retry-After` 被读进 `AccountError.retryAfter`、
+  缺头时为 0、`spaces.js` 的 `api()` 对 503 与 429 都重试且等待上限 5 秒。
 - `tests/test_readyz.py`：健康时 200 且带 `detail`；带 `X-Forwarded-For` 时不给 `detail`；
   未应用迁移、磁盘不足、库文件缺失 → 503 `down`；另一个连接持有写锁 → `busy` 但仍 200；
   Redis 连不上、上传目录不可写 → `degraded`；`/api/health` 不跟着变重；`/api/readyz/` 是 404。
