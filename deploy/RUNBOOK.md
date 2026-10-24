@@ -144,7 +144,14 @@ sudo starfield-runtime-doctor --strict     # 审计口径：低于基线的都�
 
 脚本由 `install_django.sh` 装到 `/usr/local/sbin/`，基线表装到 `/usr/local/share/starfield/`。它只读：不装软件、不改配置、不重启。
 
-退出码的取舍值得记一下：**只有 FAIL 才是 2**。`python` 是本项目必需项（读不到版本算 WARN），而 Java / .NET / Cargo 这种「装了不等于这台机器有责」的记为 CHECK，不影响退出码；没装的记 SKIP。所以 `0` 不代表所有产品都合规，只代表没有必修项。
+表里第六列 role 说明这个运行时和本项目的关系：used（生产真的在跑：python/django/nginx）、
+dev（只有开发与 CI 用：pip/node，补丁仍要跟）、unused（本项目不用：php/tomcat/java/go/rustup/cargo/dotnet/litellm）。
+unused 的行装了也只显示版本并标 NOTE，不参与退出码——机器上有别人的 PHP 8.1 不是本项目的问题，
+但报告开头会把「本项目使用 / 开发·CI / 未使用」分开列出来。
+
+退出码的取舍值得记一下：**只有 FAIL 才是 2**，而 FAIL 只可能来自 used/dev 的版本落后。
+python 是本项目必需项（读不到版本算 WARN）；unused 一律 NOTE（含 Java / .NET / Cargo 这种 manual 基线，--strict 下也不失败）；
+没装的记 SKIP。所以 `0` 不代表所有产品都合规，只代表没有必修项。
 
 处置：
 

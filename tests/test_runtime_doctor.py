@@ -130,12 +130,45 @@ class BaselineTableTests(unittest.TestCase):
         self.assertIn("CVE-2026-111943", ROWS[("rustup", "any")].cves)
         self.assertIn("CVE-2026-5222", ROWS[("cargo", "any")].cves)
 
+    def test_the_role_column_says_how_the_project_uses_each_runtime(self):
+        expected = {
+            "python": "used",
+            "django": "used",
+            "nginx": "used",
+            "pip": "dev",
+            "node": "dev",
+            "php": "unused",
+            "tomcat": "unused",
+            "java": "unused",
+            "go": "unused",
+            "rustup": "unused",
+            "cargo": "unused",
+            "dotnet": "unused",
+            "litellm": "unused",
+        }
+        for (product, _branch), baseline in ROWS.items():
+            self.assertEqual(baseline.role, expected[product], product)
+
+    def test_an_unknown_role_is_rejected(self):
+        directory = scratch_directory("role")
+        try:
+            path = directory / "baselines.tsv"
+            path.write_text(
+                "python\t3.13\t3.13.17\t\twhy\tproduction\n", encoding="utf-8"
+            )
+            with self.assertRaises(ValueError) as caught:
+                doctor.load_baselines(path)
+            self.assertIn("未知的 role", str(caught.exception))
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+
     def test_duplicate_rows_are_rejected(self):
         directory = scratch_directory("duplicate")
         try:
             path = directory / "baselines.tsv"
             path.write_text(
-                "python\t3.13\t3.13.17\t\tfirst\npython\t3.13\t3.13.18\t\tsecond\n",
+                "python\t3.13\t3.13.17\t\tfirst\tused\n"
+                "python\t3.13\t3.13.18\t\tsecond\tused\n",
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):
@@ -143,7 +176,7 @@ class BaselineTableTests(unittest.TestCase):
         finally:
             shutil.rmtree(directory, ignore_errors=True)
 
-    def test_a_row_needs_five_tab_separated_columns(self):
+    def test_a_row_needs_six_tab_separated_columns(self):
         directory = scratch_directory("columns")
         try:
             path = directory / "baselines.tsv"
@@ -183,7 +216,7 @@ class JudgeTests(unittest.TestCase):
 
     def test_a_patched_version_passes(self):
         self.assertEqual(self.judge("django", "5.2.18").status, "PASS")
-        self.assertEqual(self.judge("php", "8.4.27").status, "PASS")
+        self.assertEqual(self.judge("node", "24.22.1").status, "PASS")
 
     def test_an_older_patch_warns_by_default_and_carries_the_cves(self):
         result = self.judge("django", "5.2.7")
@@ -192,7 +225,7 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(doctor.exit_code([result]), 1)
 
     def test_strict_turns_the_warning_into_a_failure(self):
-        result = self.judge("php", "8.4.26", mode="strict")
+        result = self.judge("django", "5.2.7", mode="strict")
         self.assertEqual(result.status, "FAIL")
         self.assertEqual(doctor.exit_code([result]), 2)
 
@@ -206,8 +239,13 @@ class JudgeTests(unittest.TestCase):
         self.assertIn("基线表里没有 python/3.9", result.note)
 
     def test_manual_baselines_are_for_humans_and_do_not_fail_the_run(self):
+        # judge() 只回答“版本够不够”；manual 基线的语义是人工核对。
+        baseline = ROWS[("java", "any")]
+        self.assertEqual(doctor.judge("21.0.5", baseline, "report"), "CHECK")
+        self.assertEqual(doctor.judge("21.0.5", baseline, "strict"), "CHECK")
+        # 但 Java 在本项目里 role=unused，所以整份体检里它只算 NOTE。
         result = self.judge("java", "21.0.5")
-        self.assertEqual(result.status, "CHECK")
+        self.assertEqual(result.status, "NOTE")
         self.assertEqual(result.minimum, "manual")
         self.assertEqual(doctor.exit_code([result]), 0)
 
@@ -216,6 +254,23 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(result.status, "SKIP")
         self.assertEqual(result.note, "未安装或读不到版本")
         self.assertEqual(doctor.exit_code([result]), 0)
+
+    def test_a_runtime_the_project_does_not_use_is_only_a_note(self):
+        # 机器上装着旧 PHP 不是本项目的问题：严格模式下也只是 NOTE。
+        result = self.judge("php", "8.1.2", mode="strict")
+        self.assertEqual(result.status, "NOTE")
+        self.assertEqual(result.role, "unused")
+        self.assertIn("本项目未使用", result.note)
+        self.assertEqual(doctor.exit_code([result]), 0)
+        # 连 manual 基线也不该因为“未使用”变成 CHECK。
+        manual = self.judge("java", "17.0.2", mode="strict")
+        self.assertEqual(manual.status, "NOTE")
+
+    def test_a_development_tool_still_has_to_be_patched(self):
+        # node 只用于 CI，但它确实跑我们的测试，所以旧版本在严格模式下要失败。
+        result = self.judge("node", "22.22.0", mode="strict")
+        self.assertEqual(result.role, "dev")
+        self.assertEqual(result.status, "FAIL")
 
     def test_missing_python_is_a_warning_because_the_project_needs_it(self):
         result = self.judge("python", None)
@@ -236,8 +291,10 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(summary["pass"], 1)
         self.assertEqual(summary["warn"], 1)
         self.assertEqual(summary["skip"], 1)
-        self.assertEqual(summary["check"], 1)
+        # java 是本项目不使用的运行时：装了就只计数为 note，不参与判断。
+        self.assertEqual(summary["check"], 0)
         self.assertEqual(summary["fail"], 0)
+        self.assertEqual(summary["note"], 1)
         self.assertEqual(doctor.exit_code(results), 1)
 
     def test_a_detector_that_raises_does_not_break_the_run(self):
@@ -259,19 +316,41 @@ class ReportTests(unittest.TestCase):
         results = doctor.inspect(ROWS, {"django": detector("5.2.7"), "php": detector(None)})
         body = self.render(results)
         self.assertIn("CVE-2026-77050", body)
-        self.assertIn("SUMMARY: 0 pass / 1 warn / 0 fail / 0 check / 1 skip", body)
+        self.assertIn(
+            "SUMMARY: 0 pass / 1 warn / 0 fail / 0 check / 0 note / 1 skip", body
+        )
+
+    def test_the_report_says_which_runtimes_the_project_uses(self):
+        results = doctor.inspect(
+            ROWS,
+            {
+                "python": detector("3.13.17"),
+                "django": detector("5.2.18"),
+                "pip": detector("26.2.2"),
+                "php": detector("8.1.2"),
+            },
+        )
+        body = self.render(results)
+        self.assertIn("本项目使用: python、django", body)
+        self.assertIn("开发/CI 工具: pip", body)
+        self.assertIn("未使用（仅供参考，不参与退出码）: php", body)
+        # php 装了也只有一个版本行，不会被当成项目的告警。
+        self.assertNotIn("php       -           WARN", body)
 
     def test_json_is_machine_readable(self):
         completed = run_doctor("--json")
         self.assertIn(completed.returncode, (0, 1), completed.stderr)
         payload = json.loads(completed.stdout)
         self.assertEqual(payload["mode"], "report")
-        self.assertEqual(set(payload["summary"]), {"pass", "warn", "fail", "check", "skip"})
+        self.assertEqual(
+            set(payload["summary"]), {"pass", "warn", "fail", "check", "skip", "note"}
+        )
         self.assertEqual(payload["exit"], completed.returncode)
         products = [row["product"] for row in payload["rows"]]
         self.assertEqual(products, list(doctor.ORDER))
         self.assertTrue(all(set(row) == {
-            "product", "branch", "version", "minimum", "status", "cves", "note", "where"
+            "product", "branch", "version", "minimum", "status", "cves", "note",
+            "role", "where"
         } for row in payload["rows"]))
 
     def test_help_lists_the_modes(self):

@@ -608,6 +608,15 @@ class DeployUnitTests(unittest.TestCase):
         self.assertIn("--json", source)
         # 版本低只提醒；只有配置/必需项才失败
         self.assertIn("--strict", source)
+        # 角色列：本项目不用的运行时不能变成项目告警
+        for token in ('ROLES = ("used", "dev", "unused")', "本项目未使用", "不参与退出码"):
+            self.assertIn(token, source, token)
+        runbook = text(RUNBOOK)
+        self.assertIn("本项目使用", runbook)
+        self.assertIn("不参与退出码", runbook)
+        readme = text(ROOT / "README-Django迁移.md")
+        self.assertIn("| 产品 | 分支 | 最低版本 | 用途 | 备注 |", readme)
+        self.assertIn("本项目不用", readme)
         self.assertIn("--patched", source)
 
     def test_the_baseline_table_names_a_patch_level_per_branch(self):
@@ -618,8 +627,19 @@ class DeployUnitTests(unittest.TestCase):
         ]
         self.assertGreaterEqual(len(rows), 25)
         for row in rows:
-            self.assertEqual(len(row), 5, row)
+            self.assertEqual(len(row), 6, row)
             self.assertRegex(row[2], r"^(\d+\.\d+(\.\d+)*|manual)$", row)
+            self.assertIn(row[5], ("used", "dev", "unused"), row)
+        # 该列的用途：哪些运行时是本项目真的在跑的，哪些只是机器上装着。
+        roles = {row[0]: row[5] for row in rows}
+        self.assertEqual(roles["python"], "used")
+        self.assertEqual(roles["django"], "used")
+        self.assertEqual(roles["nginx"], "used")
+        self.assertEqual(roles["node"], "dev")
+        self.assertEqual(roles["pip"], "dev")
+        for product in ("php", "tomcat", "java", "go", "rustup", "cargo",
+                        "dotnet", "litellm"):
+            self.assertEqual(roles[product], "unused", product)
         table = {(row[0], row[1]): row[2] for row in rows}
         for branch in ("3.10", "3.11", "3.12", "3.13", "3.14", "3.15"):
             self.assertIn(("python", branch), table)

@@ -12,9 +12,10 @@ Python 本体、node、PHP、Tomcat、Go、Rust、Java、.NET 都来自发行版
 已经人工确认过补丁、不再因版本提醒。只有"配置本身构成暴露面"的检查才直接
 FAIL；本脚本做的都是版本探测，所以默认不会硬失败。
 
-生产栈只有 Python/Django/gunicorn/redis/SQLite + nginx；没有安装的运行时
-一律 SKIP 并说明本项目不使用它，不制造噪音。装了才体检，因为"这台机器上
-有没有别人装的 PHP/Tomcat"本来就是运维该知道的事实。
+生产栈只有 Python/Django/gunicorn/redis/SQLite + nginx（基线表 role=used），
+node 只用于 tests/*.test.mjs 与 CI（role=dev）；其余运行时 role=unused：装了
+就显示版本并标 NOTE，不参与退出码——"这台机器上有没有别人装的 PHP/Tomcat"
+是运维该知道的事实，但不是本项目的缺陷。没装一律 SKIP。
 
 用法：
   sudo starfield-runtime-doctor            # 体检
@@ -22,7 +23,8 @@ FAIL；本脚本做的都是版本探测，所以默认不会硬失败。
   sudo starfield-runtime-doctor --json     # 给监控或 CI 消费
 退出码：0 没问题；1 有警告；2 必须处理（仅 --strict 时出现）。
 CHECK 表示"需要人工核对"（Java/.NET/Cargo 的发行版 backport 版本号与上游不同，
-脚本判断不了），它只出现在输出里，不影响退出码。
+脚本判断不了），它只出现在输出里，不影响退出码。NOTE 表示该运行时 role=unused
+（本项目不用），只报告机器上的版本，同样不影响退出码。
 只读：不升级、不改配置、不重启任何东西。
 """
 
@@ -69,7 +71,16 @@ ORDER = (
     "nginx",
 )
 
-STATUS_ORDER = ("pass", "warn", "fail", "check", "skip")
+STATUS_ORDER = ("pass", "warn", "fail", "check", "skip", "note")
+
+# 基线表第 6 列：这个运行时在本项目里的角色。unused 的行只报告机器上的版本，
+# 从不让"这台机器上恰好装着 PHP 8.1"变成项目的告警。
+ROLES = ("used", "dev", "unused")
+ROLE_TITLES = {
+    "used": "本项目使用",
+    "dev": "开发/CI 工具",
+    "unused": "未使用（仅供参考，不参与退出码）",
+}
 
 # 这两个是项目自身的运行时：读不到版本说明检出或 venv 有问题，不能当作"没安装"。
 REQUIRED = frozenset({"python"})
@@ -82,6 +93,8 @@ class Baseline:
     minimum: str
     cves: str
     note: str
+    # used = 生产运行时；dev = 开发/CI 工具；unused = 本项目不用，只报告机器上装了什么
+    role: str = "dev"
 
 
 @dataclass
@@ -93,6 +106,7 @@ class Result:
     status: str
     cves: str
     note: str
+    role: str = "dev"
     where: str = ""
 
 
@@ -117,16 +131,23 @@ def load_baselines(path) -> Dict[Tuple[str, str], Baseline]:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             fields = line.split("\t")
-            if len(fields) != 5:
+            if len(fields) != 6:
                 raise ValueError(
-                    "%s:%d 需要 5 个制表符分隔的字段（product/branch/minimum/cves/note），读到 %d 个"
+                    "%s:%d 需要 6 个制表符分隔的字段"
+                    "（product/branch/minimum/cves/note/role），读到 %d 个"
                     % (path, number, len(fields))
                 )
-            product, branch, minimum, cves, note = (field.strip() for field in fields)
+            fields = [field.strip() for field in fields]
+            product, branch, minimum, cves, note, role = fields
+            if role not in ROLES:
+                raise ValueError(
+                    "%s:%d 未知的 role %r（只能是 %s）"
+                    % (path, number, role, "/".join(ROLES))
+                )
             key = (product, branch)
             if key in rows:
                 raise ValueError("%s:%d 重复的基线行 %s/%s" % (path, number, product, branch))
-            rows[key] = Baseline(product, branch, minimum, cves, note)
+            rows[key] = Baseline(product, branch, minimum, cves, note, role)
     return rows
 
 
@@ -147,6 +168,14 @@ def version_ge(left: str, right: str) -> bool:
     a += [0] * (width - len(a))
     b += [0] * (width - len(b))
     return a >= b
+
+
+def role_for(rows, product: str) -> str:
+    """角色按产品定，不受分支影响：没装时 branch=any，查不到行也得说对角色。"""
+    for (name, _branch), baseline in rows.items():
+        if name == product:
+            return baseline.role
+    return "dev"
 
 
 def baseline_for(rows, product: str, branch: str) -> Optional[Baseline]:
@@ -349,6 +378,12 @@ def inspect(rows, detections=None, mode: str = "report") -> List[Result]:
             note = "基线表里没有 %s/%s，请更新 deploy/runtime-baselines.tsv" % (product, branch)
         else:
             note = baseline.note
+        role = role_for(rows, product)
+        if role == "unused" and version is not None:
+            # 项目不用这个运行时：机器上装没装、装多旧都不该影响结论，
+            # 但版本本身仍要显示出来，方便判断"这台机器上到底跑着什么"。
+            status = "NOTE"
+            note = "本项目未使用（仅报告机器上的版本，不参与退出码）"
         results.append(
             Result(
                 product=product,
@@ -358,6 +393,7 @@ def inspect(rows, detections=None, mode: str = "report") -> List[Result]:
                 status=status,
                 cves=baseline.cves if baseline else "",
                 note=note,
+                role=role,
                 where=where,
             )
         )
@@ -418,28 +454,38 @@ def render(results: List[Result], mode: str, path, stream=sys.stdout) -> None:
         "--strict 判 FAIL，--patched 表示已确认补丁。",
         file=stream,
     )
+    for role in ROLES:
+        members = [result.product for result in results if result.role == role]
+        if members:
+            print("%s: %s" % (ROLE_TITLES[role], "、".join(members)), file=stream)
     print("", file=stream)
     for result in results:
         version = result.version or "-"
-        if result.status == "SKIP":
-            print("%-9s %-11s %-5s %s" % (result.product, version, "SKIP", result.note), file=stream)
+        if result.status in ("SKIP", "NOTE"):
+            print(
+                "%-9s %-11s %-5s %s"
+                % (result.product, version, result.status, result.note),
+                file=stream,
+            )
         else:
             print(
                 "%-9s %-11s %-5s 需要 >= %-11s %s"
                 % (result.product, version, result.status, result.minimum or "-", result.note),
                 file=stream,
             )
-        if result.cves:
+        # 没装的运行时不必列 CVE（unused 但装了的仍然列，那才是机器上的事实）。
+        if result.cves and result.status != "SKIP":
             print("%-9s %-11s %-5s %s" % ("", "", "", result.cves), file=stream)
     summary = summarize(results)
     print("", file=stream)
     print(
-        "SUMMARY: %d pass / %d warn / %d fail / %d check / %d skip"
+        "SUMMARY: %d pass / %d warn / %d fail / %d check / %d note / %d skip"
         % (
             summary["pass"],
             summary["warn"],
             summary["fail"],
             summary["check"],
+            summary["note"],
             summary["skip"],
         ),
         file=stream,

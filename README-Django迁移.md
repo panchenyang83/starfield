@@ -30,7 +30,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 12 | `feature/nginx-hardening` | nginx 版本基线与 CVE 体检（`starfield-nginx-doctor`）、关会话票据的 TLS 片段、安装脚本装并在装完体检、运维手册的补丁与回滚流程 | 已提交 PR（#19） |
 | 13 | `feature/abuse` | 边缘抗滥用：四档限流（api / auth / expensive / static）、慢速请求超时、扫描器与敏感路径 404、方法白名单、robots.txt、爬虫 1r/s、下载限速；超限从 503 改 429（前端会退避重试） | 已提交 PR（#20） |
 | 14 | `feature/abuse-quota` | 应用层配额（search 40/min、gallery 120/min，只在 Redis 可用时计数）+ fail2ban 两个 jail（429 洪泛、401 撞库）+ Cloudflare realip 文档与「被打的时候」运维小节 | 已提交 PR（#21） |
-| 15 | `feature/runtime-cve` | 运行时 CVE 基线表（Python / Django / pip / Node / PHP / Tomcat / Java / Go / Rust / .NET / LiteLLM / nginx）与只读体检脚本，装机时自动跑一次 | 已提交 PR（#22） |
+| 15 | `feature/runtime-cve` | 运行时 CVE 基线表（Python / Django / pip / Node / PHP / Tomcat / Java / Go / Rust / .NET / LiteLLM / nginx，按 used/dev/unused 标注本项目是否使用）与只读体检脚本，装机时自动跑一次 | 已提交 PR（#22） |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -85,8 +85,8 @@ deploy/nginx-api-upstream.conf   location 片段：proxy_pass 与转发头（被
 deploy/nginx-static.conf         server{} 片段：静态站与安全头、扫描器 404、robots.txt
 deploy/nginx-tls.conf           server{} 片段：TLS 版本、会话缓存、关掉会话票据（CVE-2026-97629）
 deploy/nginx-doctor.sh          体检：版本基线 + 五个 CVE 的触发条件（只读，装到 /usr/local/sbin）
-deploy/runtime-baselines.tsv    运行时最低补丁号与对应 CVE（唯一基线来源，带采集日期）
-deploy/runtime-doctor.py        按基线体检这台机器：Python/Django/Node/PHP/Tomcat/Go/Java/.NET/…
+deploy/runtime-baselines.tsv    运行时最低补丁号、CVE 与用途（used/dev/unused；唯一基线来源，带采集日期）
+deploy/runtime-doctor.py        按基线体检这台机器；本项目没用的运行时只报 NOTE，不影响退出码
 deploy/backup.sh                 在线备份（sqlite3 backup API + files/ 硬链接快照）
 deploy/starfield-backup.{service,timer}    每日备份 timer
 deploy/starfield-maintain.{service,timer}  每周 optimize_database timer
@@ -701,21 +701,32 @@ CF-Connecting-IP` 片段，包含官方 15 个 v4 / 7 个 v6 网段。它**没�
 ### 2e. 运行时版本基线（阶段 15）
 
 nginx 之外的语言运行时也会出洞，而且补丁节奏与发行版不同步。仓库里只有一份基线表：
-`deploy/runtime-baselines.tsv`，五列（产品 / 主版本分支 / 最低已知良好补丁号 / CVE / 说明），
-数据来自各上游安全页与披露（Python、Django、PHP、Node、Go、Tomcat、RustSec、Check Point 的
-LiteLLM 公告），采集日期写在文件头。
+`deploy/runtime-baselines.tsv`，六列（产品 / 主版本分支 / 最低已知良好补丁号 / CVE / 说明 /
+**用途**），数据来自各上游安全页与披露（Python、Django、PHP、Node、Go、Tomcat、RustSec、
+Check Point 的 LiteLLM 公告），采集日期写在文件头。
 
-| 产品 | 分支 | 最低版本 | 备注 |
-| --- | --- | --- | --- |
-| python | 3.10–3.15 | 3.10.22 / 3.11.17 / 3.12.15 / 3.13.17 / 3.14.9 / 3.15.1 | 含 `tarfile`/`zipfile` 与 ipaddress 相关 CVE |
-| django | 5.2 / 6.0 / 6.1 | 5.2.18 / 6.0.9 / 6.1.2 | 我们锁在 5.2 LTS |
-| php | 8.2–8.5 | 8.2.35 / 8.3.36 / 8.4.27 / 8.5.12 | 两个未授权 RCE，官方口径是「只能升级」 |
-| node | 22 / 24 / 26 | 22.23.4 / 24.22.1 / 26.12.1 | 含 inspector 与权限模型 CVE |
-| tomcat | 9.0 / 10.1 / 11.0 | 9.0.123 / 10.1.61 / 11.0.27 | AJP/HTTP2 串线、JNDIRealm 认证绕过 |
-| go | 1.26 / 1.27 | 1.26.9 / 1.27.2 | `net/http` Trailer 注入与 Range CPU 耗尽 |
-| rustup / cargo | any | 1.29.2 / manual | rustup 只影响信任根；crate 漏洞按 RustSec 自评 |
-| java / dotnet | any | manual | 没有单一补丁号，按表里 CVE 自查 |
-| litellm | any | 1.83.10 | `/config/update` 缺授权、`user_config` SSRF |
+第六列 `role` 回答「这个运行时和本项目到底有没有关系」，取值三种：
+
+- `used` —— 生产栈真的在跑（Python + Django + gunicorn + redis + SQLite，边缘 nginx）；
+- `dev` —— 只有开发/CI 用（pip、node：`dist/` 是无构建的浏览器 ES module，
+  生产不需要 node，但 `tests/*.mjs` 在 CI 里跑，所以它的补丁仍然要跟）；
+- `unused` —— 本项目不用（php、tomcat、java、go、rustup、cargo、dotnet、litellm）。
+  装了只显示版本并标 `NOTE`，**从不参与退出码** —— 机器上恰好有别人的 PHP 8.1
+  不是本项目的缺陷，但运维仍然有权知道这台机器上跑着什么。
+
+| 产品 | 分支 | 最低版本 | 用途 | 备注 |
+| --- | --- | --- | --- | --- |
+| python | 3.10–3.15 | 3.10.22 / 3.11.17 / 3.12.15 / 3.13.17 / 3.14.9 / 3.15.1 | 使用 | 含 `tarfile`/`zipfile` 与 ipaddress 相关 CVE |
+| django | 5.2 / 6.0 / 6.1 | 5.2.18 / 6.0.9 / 6.1.2 | 使用 | 我们锁在 5.2 LTS |
+| nginx | 1.30 / 1.31 | 1.30.6 / 1.31.7 | 使用（边缘） | 配置细节见 2b，由 `starfield-nginx-doctor` 负责 |
+| pip | any | 26.2.2 | 开发/CI | 只影响安装期信任根（eMudhra CA），生产不跑 pip |
+| node | 22 / 24 / 26 | 22.23.4 / 24.22.1 / 26.12.1 | 开发/CI | 含 inspector 与权限模型 CVE；生产不需要 node |
+| php | 8.2–8.5 | 8.2.35 / 8.3.36 / 8.4.27 / 8.5.12 | 未使用 | 两个未授权 RCE，官方口径是「只能升级」 |
+| tomcat | 9.0 / 10.1 / 11.0 | 9.0.123 / 10.1.61 / 11.0.27 | 未使用 | AJP/HTTP2 串线、JNDIRealm 认证绕过 |
+| go | 1.26 / 1.27 | 1.26.9 / 1.27.2 | 未使用 | `net/http` Trailer 注入与 Range CPU 耗尽 |
+| rustup / cargo | any | 1.29.2 / manual | 未使用 | rustup 只影响信任根；crate 漏洞按 RustSec 自评 |
+| java / dotnet | any | manual | 未使用 | 没有单一补丁号，按表里 CVE 自查 |
+| litellm | any | 1.83.10 | 未使用 | `/config/update` 缺授权、`user_config` SSRF |
 
 体检（只读，不装软件、不改配置、不重启）：
 
@@ -726,13 +737,14 @@ sudo starfield-runtime-doctor --patched    # 只判到没到基线，不再逐�
 sudo starfield-runtime-doctor --strict     # 审计口径：低于基线即失败
 ```
 
-退出码的取舍：**只有 FAIL 是 2**。`python` 是必需项（读不到版本给 WARN），Java / .NET / Cargo
-这种「装了不等于这台机器有责」的记为 CHECK、不影响退出码，未安装记 SKIP。因此 `0` 的含义是
-「没有必修项」，不是「所有产品都合规」。nginx 那一行会调用 `starfield-nginx-doctor`，两个脚本
-不需要分别看。
+退出码的取舍：**只有 FAIL 是 2**。`python` 是必需项（读不到版本给 WARN），未安装记 SKIP。
+`unused` 的运行时（含 Java / .NET / Cargo 这种 manual 基线）一律记 NOTE，`--strict` 下也不会
+变成失败；`used` 与 `dev` 才按版本判定。因此 `0` 的含义是「没有任何必修项」，不是「所有产品
+都合规」。报告开头会分三行列出「本项目使用 / 开发·CI 工具 / 未使用」，看一眼就知道该关心谁。
+nginx 那一行会调用 `starfield-nginx-doctor`，两个脚本不需要分别看。
 
 基线表过期时的更新方式：改 tsv 与文件头日期，跑 `python -m unittest tests.test_runtime_doctor`；
-格式坏了（列数不对、重复的产品+分支）会当场报错。CI 里除单测外还会在干净的 runner 上真跑一次
+格式坏了（列数不对、重复的产品+分支、role 不是 used/dev/unused）会当场报错。CI 里除单测外还会在干净的 runner 上真跑一次
 `deploy/runtime-doctor.py --json`，断言 Python 被识别出来。
 
 ### 3. 容量
