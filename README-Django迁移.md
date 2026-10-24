@@ -27,6 +27,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 9 | `feature/pilot` | 书房试点：`seed_demo` 把一间带 5 篇阅读笔记的示例书房写进数据库（与真实内容同路径、同权限），作品范围加类型筛选 | 已提交 PR |
 | 10 | `feature/dive` | 进入/离开星系的俯冲动画（零依赖，在既有 RAF 里做）；结构化访问日志与 `X-Request-Id`；每分钟健康探针与可选告警钩子；备份 manifest（sha256）、`--verify` 恢复演练与异地副本 | 已提交 PR |
 | 11 | `feature/readyz` | `GET /api/readyz` 就绪探针（库可写 + 迁移/磁盘/上传目录/Redis）；回滚脚本、一页运维手册、静态站安全头、journald 上限 | 已提交 PR |
+| 12 | `feature/nginx-hardening` | nginx 版本基线与 CVE 体检（`starfield-nginx-doctor`）、关会话票据的 TLS 片段、安装脚本装并在装完体检、运维手册的补丁与回滚流程 | 已提交 PR（#19） |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -77,6 +78,8 @@ deploy/rollback_to_legacy.sh     把 8091 交还给旧单元（数据库不回�
 deploy/nginx-http.conf           http{} 片段：limit_req/limit_conn 两个 zone、server_tokens
 deploy/nginx-api.conf            server{} 片段：限流、转发头、拒绝 /tools
 deploy/nginx-static.conf        location / 片段：静态站安全头与 ETag 缓存
+deploy/nginx-tls.conf           server{} 片段：TLS 版本、会话缓存、关掉会话票据（CVE-2026-97629）
+deploy/nginx-doctor.sh          体检：版本基线 + 五个 CVE 的触发条件（只读，装到 /usr/local/sbin）
 deploy/backup.sh                 在线备份（sqlite3 backup API + files/ 硬链接快照）
 deploy/starfield-backup.{service,timer}    每日备份 timer
 deploy/starfield-maintain.{service,timer}  每周 optimize_database timer
@@ -558,10 +561,11 @@ Django 只提供 `/api`。把 SPA 改成 Django 模板会丢掉离线可用、�
 写 `/etc/starfield/starfield.env`（0600）；`--with-redis` 时装 `redis-server` 并生成
 独立实例的配置 `/etc/redis/starfield.conf`（`127.0.0.1:6380`、随机 `requirepass`、
 `maxmemory-policy noeviction`、不落盘）与单元 `redis-starfield.service`；把 7 个
-unit/timer 装进 `/etc/systemd/system` 并启用三个 timer；把三个 Nginx 片段复制到
+unit/timer 装进 `/etc/systemd/system` 并启用三个 timer；把四个 Nginx 片段复制到
 `/etc/nginx/snippets/`，把 `journald-starfield.conf` 放进
-`/etc/systemd/journald.conf.d/`（日志上限），**不修改** `nginx.conf`，最后打印需要手工
-include 的三行。
+`/etc/systemd/journald.conf.d/`（日志上限），把体检脚本装到
+`/usr/local/sbin/starfield-nginx-doctor` 并当场跑一次（有告警不中断安装），**不修改**
+`nginx.conf`，最后打印需要手工 include 的四行。
 
 ### 2. Nginx
 
@@ -571,16 +575,35 @@ include 的三行。
     include /etc/nginx/snippets/starfield-limits.conf;   # http{}
     include /etc/nginx/snippets/starfield-api.conf;      # server{}
     include /etc/nginx/snippets/starfield-static.conf;   # server{}
+    include /etc/nginx/snippets/starfield-tls.conf;      # server{}，可选
     nginx -t && systemctl reload nginx
 
 如果那个 `server{}` 里已经有 `location /`（默认站点常见），先删掉它：一个 server 里
 两个 `location /` 是配置错误，`nginx -t` 会直接失败。
 
-两个片段分工：`starfield-api.conf` 用 `limit_req`（每 IP 30r/s，burst 120）与
+片段分工：`starfield-api.conf` 用 `limit_req`（每 IP 30r/s，burst 120）与
 `limit_conn`（每 IP 20 个连接）在 Django 之前挡住洪峰，超限回 503；补
 `X-Forwarded-For` 与安全响应头；把 `/tools` 整体 404。`starfield-static.conf` 管
 `/var/www/starfield` 的静态站：`Cache-Control: no-cache`（无内容哈希，靠 ETag 走 304）
 加上 HSTS / `nosniff` / `Referrer-Policy` / `X-Frame-Options` / CSP。
+`starfield-tls.conf` 是可选的一段 TLS 参数（TLSv1.2+、shared 会话缓存、
+`ssl_session_tickets off;`），不含证书路径。
+
+### 2b. nginx 的版本与已知漏洞
+
+nginx 的二进制来自发行版，仓库锁不住它，所以「打完补丁没有」必须到机器上回答：
+
+    sudo starfield-nginx-doctor              # 0 正常 / 1 需人工确认 / 2 必须处理
+    sudo starfield-nginx-doctor --strict     # 审计口径：版本低于上游修复线即失败
+    sudo starfield-nginx-doctor --patched    # 发行版已 backport（DSA/USN）
+
+2026-10 那批公告的修复线是 **1.30.6 stable / 1.31.7 mainline**（两条线不能只比大小：
+1.31.0–1.31.6 比 1.30.6 新，却仍未修复）。五个 CVE 里四个的触发条件（alias+rewrite、
+njs、`aio on`、HTTP/3）我们的配置本来就不满足，只有 **CVE-2026-97629**（会话票据伪造，
+可绕过 `ssl_verify_client` 的客户端证书校验）取决于你自己 `server{}` 的写法 —— 这就是
+`starfield-tls.conf` 里那行 `ssl_session_tickets off;` 的来由：关掉票据后复用走 shared
+缓存，只损失一点 TLS 1.3 会话复用，功能不受影响。处置、升级与回滚步骤见
+`deploy/RUNBOOK.md` 第 7 节。
 
 ### 3. 容量
 
@@ -683,8 +706,11 @@ starfield-maintain.timer`。
 - `tests/test_deploy_unit.py`：单元、gunicorn 配置、切换/回滚脚本、安装脚本、备份/维护
   timer、Redis 实例与两个 Nginx 片段的静态断言（端口 8091、`gthread`、`MemoryMax=50%`、
   `/tools` 两条 `return 404`、`test -x gunicorn`、`verify` 早于 `migrate`、两个 timer 的
-  `Persistent=true`），运维手册必须覆盖的症状清单、静态站的 HSTS/CSP/无 `proxy_pass`、
-  journald 的容量与速率上限、安装脚本会装静态片段与 journald 配置，外加 `bash -n` 语法检查。
+  `Persistent=true`），运维手册必须覆盖的症状清单（含 nginx 补丁一节）、静态站的
+  HSTS/CSP/无 `proxy_pass`、journald 的容量与速率上限、安装脚本会装静态片段、TLS 片段、
+  体检脚本与 journald 配置，外加 `bash -n` 语法检查。体检脚本本身在 CI 上用假 `nginx`
+  跑行为用例：未打补丁的版本要求补丁、打补丁的机器全 PASS、`--strict` 直接失败、
+  mTLS + 默认票据判为失败、没装 nginx 时 SKIP 并退出 0。
 - `tests/test_readyz.py`：健康时 200 且带 `detail`；带 `X-Forwarded-For` 时不给 `detail`；
   未应用迁移、磁盘不足、库文件缺失 → 503 `down`；另一个连接持有写锁 → `busy` 但仍 200；
   Redis 连不上、上传目录不可写 → `degraded`；`/api/health` 不跟着变重；`/api/readyz/` 是 404。

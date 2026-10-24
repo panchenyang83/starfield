@@ -103,7 +103,35 @@ sudo deploy/rollback_to_legacy.sh              # 停 Django，起旧的 starfiel
 
 数据库不回退：旧服务会忽略 `django_migrations` 表和新索引。想再切回来跑 `switch_to_django.sh`。
 
-## 7. 日志与请求 id
+## 7. nginx 版本基线与 CVE 响应
+
+nginx 是我们的 TLS 边界，而仓库不锁它的版本：`install_django.sh` 只放配置片段，二进制来自发行版。所以「这台机器打完补丁没有」只能在机器上回答。
+
+2026-10-14 那批公告的修复线是 **1.30.6（stable）/ 1.31.7（mainline）**，五个 CVE 里四个的触发条件我们的配置天然不满足（没有 alias+rewrite、没有 njs、没有 aio on、没开 HTTP/3），唯独 **CVE-2026-97629**（会话票据伪造，可绕过 `ssl_verify_client` 的客户端证书校验）取决于你自己 `server{}` 的写法。
+
+```bash
+sudo starfield-nginx-doctor            # 0 = 没问题, 1 = 需人工确认, 2 = 必须处理
+sudo starfield-nginx-doctor --strict   # 审计口径：版本低于上游修复线即算失败
+sudo starfield-nginx-doctor --patched  # 发行版已 backport（DSA/USN），别再提醒版本
+```
+
+脚本由 `install_django.sh` 装到 `/usr/local/sbin/`，只读：不升级、不改配置、不重启。
+
+手工核对的三个命令：
+
+```bash
+nginx -v                                            # 版本
+nginx -T | grep -E 'ssl_session_(cache|tickets)'    # 是否命中 -97629 的条件
+apt list --upgradable 2>/dev/null | grep -i nginx    # 发行版补丁状态
+```
+
+**临时缓解**（不想马上升级）：在 HTTPS 的 `server{}` 里 `include /etc/nginx/snippets/starfield-tls.conf;`，它把 `ssl_session_tickets off;`。代价只是 TLS 1.3 客户端的会话复用变少，功能不受影响。也可以显式配三把轮转的 `ssl_session_ticket_key`。不要为了缓解去开 HTTP/3 —— 那会引入另外两个 CVE。
+
+**升级**：`apt upgrade nginx`（或换 nginx.org 官方源）→ `nginx -t` → `systemctl reload nginx` → 重跑 doctor。reload 不断连接，不需要切服务、不涉及数据库。
+
+**回滚**：升级后 nginx 起不来就 `apt install nginx=<旧版本>`（或 `dpkg -i` 缓存里的 .deb），再 `nginx -t && systemctl reload nginx`；实在不行先把 `include starfield-tls.conf` 注释掉恢复上一份可用配置。Django 侧与数据库不受影响。
+
+## 8. 日志与请求 id
 
 - 访问日志：`journalctl -u starfield-django -n 200 --no-pager`（每请求一行 JSON：`ts/req/method/path/status/ms`）。
 - 关闭访问日志（压测时）：`STARFIELD_ACCESS_LOG=0` 后重启。
@@ -111,7 +139,7 @@ sudo deploy/rollback_to_legacy.sh              # 停 Django，起旧的 starfiel
 - journal 上限是 500MiB / 30 天（`/etc/systemd/journald.conf.d/starfield.conf`）。
 - 探针失败：`journalctl -u starfield-uptime`；要转发到手机/群里，在 env 文件里配 `STARFIELD_UPTIME_HOOK`。
 
-## 8. 发布顺序与已知边界
+## 9. 发布顺序与已知边界
 
 - 功能分支 → PR → CI 全绿 → 合并 → 上机 `switch_to_django.sh`（它自带备份与自动回滚）。
 - 已知与旧实现的差异：HTTP/1.0、JSON 无 `Content-Length`、重复的 `Origin`/`Content-Type`/`Content-Length` 被静默接受、`Server: StarfieldAPI`。详见 `README-Django迁移.md` 的「已知差异」。
