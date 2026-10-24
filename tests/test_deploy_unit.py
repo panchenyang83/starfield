@@ -509,8 +509,12 @@ class DeployUnitTests(unittest.TestCase):
             "ssl_session_cache shared:SSL:10m;\nssl_session_tickets off;\n"
             "server_tokens off;\nlocation ^~ /tools/ { return 404; }")
         self.assertEqual(code, 1, output)
+        # The doctor warns about each missing piece; the wording of a WARN differs
+        # from the PASS line, so assert on the identifiers it names, not the verdict.
         self.assertIn("robots.txt", output)
-        self.assertIn("限流分档", output)
+        for needle in ("starfield_auth", "starfield_expensive", "limit_req_status", "client_header_timeout"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, output)
 
     def test_the_doctor_treats_mtls_with_default_tickets_as_a_breach(self):
         code, output = self._run_doctor(
