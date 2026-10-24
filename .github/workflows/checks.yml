@@ -84,6 +84,10 @@ jobs:
           python -m unittest tests.test_uptime_script -v
       - name: Access log and request ids
         run: python -m unittest tests.test_request_log -v
+      - name: Read and write quotas, automatic bans
+        run: |
+          # fakeredis comes from the real-Lua step above.
+          python -m unittest tests.test_abuse_limits -v
       - name: Readiness probe
         run: python -m unittest tests.test_readyz -v
       - name: Production runner smoke test

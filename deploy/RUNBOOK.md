@@ -139,7 +139,58 @@ apt list --upgradable 2>/dev/null | grep -i nginx    # 发行版补丁状态
 - journal 上限是 500MiB / 30 天（`/etc/systemd/journald.conf.d/starfield.conf`）。
 - 探针失败：`journalctl -u starfield-uptime`；要转发到手机/群里，在 env 文件里配 `STARFIELD_UPTIME_HOOK`。
 
-## 9. 发布顺序与已知边界
+## 9. 被打的时候（DDoS / 爬虫 / 扫描器）
+
+先分清是哪一类，处置完全不同。
+
+```sh
+# 1) 站还活着吗（就绪语义：ok / degraded / 503 down）
+curl -s http://127.0.0.1:8091/api/readyz | head -c 400; echo
+
+# 2) 谁在打：429 的发起者排行（边缘 zone 与 app 配额都打 429）
+grep ' 429 ' /var/log/nginx/access.log | awk '{print $1}' | sort | uniq -c | sort -rn | head -20
+
+# 3) 已经在封谁
+fail2ban-client status starfield-ratelimit
+fail2ban-client status starfield-auth
+fail2ban-client banned          # 全部 jail 的封禁列表
+```
+
+| 症状 | 判断 | 处置 |
+| --- | --- | --- |
+| 大量 429、`limit_req` 生效 | 单 IP 或小段 IP 刷接口 | 等 fail2ban 自动封（20 次/10 分钟 → 30 分钟）；急的时候手工封：`fail2ban-client set starfield-ratelimit banip 203.0.113.9` |
+| 大量 401 针对 `/api/auth/login` | 撞库 | `starfield-auth` jail（5 次/10 分钟 → 4 小时）；同时确认 `/api/auth/login` 走的是 `starfield_auth` zone（3r/s） |
+| 大量 404 打 `/.env`、`/wp-login.php`、`*.php` | 扫描器 | nginx 已直接 404，不进 Django；只需确认 access.log 里这些 404 没有变成 200 |
+| 200 但 CPU 打满 | 爬虫在抓公开作品流 / 搜索 | 看 `starfield_expensive` zone（5r/s）与 app 配额（search 40/min、gallery 120/min，只在 Redis 可用时生效）；必要时临时把 zone 的 `rate` 调小后 `nginx -s reload` |
+| 带宽打满、`/api/files/` 流量大 | 大文件被反复拉 | `location /api/files/` 已有 `limit_rate 8m`；必要时临时降到 `limit_rate 1m` 并 `reload` |
+| `503 overloaded` 持续 | 闸门被打满（worker 4 槽） | 这是保护，不是故障；确认是攻击就让边缘先挡（zone 收紧 / fail2ban），不要抬高 `WORKER_LIMIT` |
+| 连接数打满、`worker_connections` 告警 | 慢速攻击 / 连接耗尽 | 已配 `client_header_timeout 10s`、`client_body_timeout 15s`、`send_timeout 15s`、`keepalive_timeout 20s`、`reset_timedout_connection on`；确认生效：`nginx -T | grep -E "client_header_timeout|reset_timedout"` |
+
+手工解封（误封申诉时）：
+
+```sh
+fail2ban-client set starfield-ratelimit unbanip 203.0.113.9
+fail2ban-client set starfield-auth unbanip 203.0.113.9
+```
+
+保留证据：把 `X-Request-Id`、时间段、`access.log` 对应行、`fail2ban-client banned` 的截图存下来，再动手清日志。
+
+### 真被打穿时（带宽/连接层）
+
+单机 nginx 挡不住流量型 DDoS，这一步只能靠上游：
+
+1. **Cloudflare（可选，尚未启用）**：`deploy/nginx-realip.conf` 是现成片段，启用步骤写在文件头（先切 NS、再 include、最后只放行 CF 网段回源）。没有 CDN 时不要 include 它。
+2. **云厂商的 DDoS 高防 / 流量清洗**：直接在控制台开，不需要改代码。
+3. **临时把源站只对 CDN 网段开放**：`ufw`/安全组里封掉 80/443 的其它来源。
+4. 极端情况：`systemctl stop nginx`（站点下线，但数据库与备份不受影响），等流量过去再起。
+
+事后要做的三件事：
+
+- 看 `journalctl -u starfield-django --since "-1h" | grep -c '"status":5'` 确认没有把 5xx 打出来；
+- 看 `deploy/backup.sh` 的 timer 是否照常跑过（`systemctl list-timers starfield-backup.timer`）；
+- 如果某个 IP 段反复来，写进 `/etc/fail2ban/jail.d/starfield.conf` 的 `ignoreip` 反面 —— 也就是保持封禁，不要加白。
+
+## 10. 发布顺序与已知边界
 
 - 功能分支 → PR → CI 全绿 → 合并 → 上机 `switch_to_django.sh`（它自带备份与自动回滚）。
 - 已知与旧实现的差异：HTTP/1.0、JSON 无 `Content-Length`、重复的 `Origin`/`Content-Type`/`Content-Length` 被静默接受、`Server: StarfieldAPI`。详见 `README-Django迁移.md` 的「已知差异」。

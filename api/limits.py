@@ -48,6 +48,15 @@ def bucket(identity):
     return KEY_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def available():
+    """True when a shared counter is possible at all.
+
+    Read-only endpoints use this to decide whether to count in Redis or to stay
+    with the nginx quota: their SQLite fallback would write a row per request.
+    """
+    return cache.client() is not None
+
+
 def enforce(policies):
     """Return True when Redis counted the attempt, False to fall back to SQLite.
 
