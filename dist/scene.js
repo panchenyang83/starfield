@@ -1,6 +1,6 @@
 import * as THREE from './vendor/three.module.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
-import { DIVE_DISTANCE, divePlan, easeInCubic, easeOutCubic } from './view-state.js';
+import { DIVE_DISTANCE, constellationExtent, divePlan, easeInCubic, easeOutCubic, revealDistance } from './view-state.js';
 
 const TAU = Math.PI * 2;
 const VOID = 0x050810;
@@ -195,7 +195,10 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
   const environment = new THREE.Group();
   const content = new THREE.Group();
   const bridgeGroup = new THREE.Group();
-  scene.add(environment, bridgeGroup, content);
+  // The constellation group carries a temporary offset while one map replaces
+  // another, so the bridges have to travel with it.
+  scene.add(environment, content);
+  content.add(bridgeGroup);
   const clusterMap = new Map(clusters.map((cluster) => [cluster.id, cluster]));
   const pointMaterials = [];
   const dustByCluster = new Map();
@@ -288,6 +291,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
   const raycaster = new THREE.Raycaster();
   const projected = new THREE.Vector3();
   const scratch = new THREE.Vector3();
+  const worldScratch = new THREE.Vector3();
 
   const selection = new THREE.Group();
   const ringPositions = [];
@@ -407,7 +411,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     }
     buildBridges();
     refreshFilter();
-    if (selectedId !== null && recordMap.has(selectedId)) selection.position.copy(recordMap.get(selectedId).position);
+    if (selectedId !== null && recordMap.has(selectedId)) selection.position.copy(recordMap.get(selectedId).position).add(content.position);
     else selection.visible = false;
   }
 
@@ -420,12 +424,15 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     const toFov = config.fov ?? camera.fov;
     const fromVeil = config.fromVeil ?? null;
     const toVeil = config.toVeil ?? null;
+    const fromContent = config.fromContent ? config.fromContent.clone() : null;
+    const toContent = config.toContent ? config.toContent.clone() : null;
     controls.update();
     if (reducedMotion) {
       controls.target.copy(target);
       camera.position.copy(position);
       camera.fov = 43;
       camera.updateProjectionMatrix();
+      if (toContent) content.position.copy(toContent);
       if (toVeil !== null) setVeil(toVeil);
       animation = null;
       config.onDone?.();
@@ -443,8 +450,22 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       toFov,
       fromVeil,
       toVeil,
+      fromContent,
+      toContent,
       onDone: config.onDone || null,
     };
+  }
+
+  // The constellation is pinned to the clicked star only while the camera flies
+  // out of it. If anything interrupts that flight, shifting the camera by the
+  // same vector restores the world origin without moving a pixel, so later
+  // camera moves (reset, focusNode, a stored view) stay in world coordinates.
+  function settleContent() {
+    if (content.position.lengthSq() === 0) return;
+    camera.position.sub(content.position);
+    controls.target.sub(content.position);
+    content.position.set(0, 0, 0);
+    controls.update();
   }
 
   function markSelected(id) {
@@ -452,7 +473,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     const record = recordMap.get(id);
     selection.visible = !!record;
     if (record) {
-      selection.position.copy(record.position);
+      selection.position.copy(record.position).add(content.position);
       ring.material.color.set(record.node.color || clusterMap.get(record.node.cluster)?.color || '#accbef');
     }
   }
@@ -462,7 +483,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     if (!record) return;
     markSelected(id);
     const direction = camera.position.clone().sub(controls.target).normalize();
-    const target = record.position.clone();
+    const target = record.position.clone().add(content.position);
     animateCamera(target, target.clone().add(direction.multiplyScalar(width < 700 ? 48 : 43)));
   }
 
@@ -476,16 +497,19 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
 
   function reset() {
     markSelected(null);
+    settleContent();
     animateCamera(overviewTarget, overviewPosition, 1500);
   }
 
   // World map <-> one constellation. Falls into the clicked star, swaps the
-  // scene at the closest frame behind the veil, then unfolds the new one.
+  // scene at the closest frame behind the veil, then blooms the new
+  // constellation where that star was and flies it back to the middle.
   // swap() must be synchronous: setNodes rebuilds the whole constellation.
   function transition({ dive = null, swap, destination = null, plan = null } = {}) {
     const hasOrigin = Array.isArray(dive) && dive.length === 3;
     const config = plan || divePlan({ hasOrigin, reducedMotion });
     animation = null;
+    settleContent();
     const applyDestination = () => {
       if (destination) {
         controls.target.fromArray(destination.target);
@@ -516,7 +540,22 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       fromVeil: 0,
       toVeil: config.veil,
       onDone: () => {
+        // The new map is built around the origin of its own coordinate space.
+        // Pinning the whole group onto the star that was just clicked is what
+        // makes the galaxy open in place instead of at the middle of the world;
+        // the emerge then slides the group home while the camera pulls out, so
+        // the constellation grows out of the star the reader pointed at.
+        if (hasOrigin) content.position.copy(target);
         swap();
+        if (hasOrigin) {
+          const extent = constellationExtent(records.map((record) => record.position.toArray()));
+          // Frame the system for the lens the dive left behind; the emerge then
+          // widens the lens back to 43 as the camera pulls out.
+          const distance = revealDistance({ extent, fov: camera.fov, aspect: width / Math.max(height, 1) });
+          controls.target.copy(target);
+          camera.position.copy(target).add(direction.clone().multiplyScalar(distance));
+          controls.update();
+        }
         const emergeTarget = destination ? vector(destination.target) : overviewTarget.clone();
         const emergePosition = destination ? vector(destination.position) : overviewPosition.clone();
         animateCamera(emergeTarget, emergePosition, {
@@ -525,6 +564,8 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
           fov: 43,
           fromVeil: config.veil,
           toVeil: 0,
+          fromContent: hasOrigin ? content.position.clone() : null,
+          toContent: hasOrigin ? new THREE.Vector3() : null,
         });
       },
     });
@@ -536,8 +577,10 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     animateCamera(vector(view.target), vector(view.position), { duration, ease: easeOutCubic });
   }
 
-  function project(position) {
-    projected.copy(position).project(camera);
+  function project(position, offset = null) {
+    projected.copy(position);
+    if (offset) projected.add(offset);
+    projected.project(camera);
     return { x: (projected.x * 0.5 + 0.5) * width, y: (-projected.y * 0.5 + 0.5) * height, visible: projected.z > -1 && projected.z < 1 && projected.x > -1.1 && projected.x < 1.1 && projected.y > -1.1 && projected.y < 1.1 };
   }
 
@@ -556,10 +599,11 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       return priority(b) - priority(a);
     });
     for (const record of ordered) {
-      const point = project(record.position);
+      const point = project(record.position, content.position);
       record.screen = point;
       const important = record.node.id === selectedId || record === hovered;
-      const near = cameraDistance < 78 && camera.position.distanceTo(record.position) < 100;
+      worldScratch.copy(record.position).add(content.position);
+      const near = cameraDistance < 78 && camera.position.distanceTo(worldScratch) < 100;
       const showAtOverview = width > 800 && (record.clusterIndex === 0 || record.clusterIndex === 3);
       let visible = point.visible && record.active && (important || near || showAtOverview);
       const labelWidth = Math.max(String(record.node.name).length * 12, 48);
@@ -603,6 +647,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     pointerStart = { x: event.clientX, y: event.clientY, id: event.pointerId };
     dragged = false;
     animation = null;
+    settleContent();
     renderer.domElement.style.cursor = 'grabbing';
   };
   const onPointerMove = (event) => {
@@ -625,7 +670,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
   };
   const onPointerCancel = () => { pointerStart = null; dragged = false; };
   const onPointerLeave = () => setHovered(null);
-  const onWheel = () => { animation = null; };
+  const onWheel = () => { animation = null; settleContent(); };
   const canvas = renderer.domElement;
   canvas.style.cursor = 'grab';
   canvas.addEventListener('pointerdown', onPointerDown);
@@ -670,6 +715,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       const eased = animation.ease(t);
       controls.target.lerpVectors(animation.fromTarget, animation.target, eased);
       camera.position.lerpVectors(animation.fromPosition, animation.position, eased);
+      if (animation.fromContent && animation.toContent) content.position.lerpVectors(animation.fromContent, animation.toContent, eased);
       if (animation.toFov !== animation.fromFov) {
         camera.fov = animation.fromFov + (animation.toFov - animation.fromFov) * eased;
         camera.updateProjectionMatrix();
@@ -721,6 +767,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       camera.updateProjectionMatrix();
       setVeil(0);
       animation = null;
+      settleContent();
     }
   }
   document.addEventListener('visibilitychange', visibilityChanged);
@@ -730,8 +777,8 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
   frame = requestAnimationFrame(render);
 
   return {
-    getView(){return {position:camera.position.toArray(),target:controls.target.toArray()};},
-    setView(view){if(!view)return;animation=null;camera.position.fromArray(view.position);controls.target.fromArray(view.target);controls.update();},
+    getView(){animation=null;settleContent();return {position:camera.position.toArray(),target:controls.target.toArray()};},
+    setView(view){if(!view)return;animation=null;settleContent();camera.position.fromArray(view.position);controls.target.fromArray(view.target);controls.update();},
     setNodes,
     setFilter(ids) {
       filterIds = ids == null ? null : new Set(ids);
@@ -746,6 +793,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     setAutoRotate(value) { autoRotateRequested = Boolean(value); },
     zoom(delta) {
       animation = null;
+      settleContent();
       scratch.copy(camera.position).sub(controls.target);
       const distance = clamp(scratch.length() * Math.exp(-Number(delta) * 0.16), controls.minDistance, controls.maxDistance);
       camera.position.copy(controls.target).add(scratch.normalize().multiplyScalar(distance));

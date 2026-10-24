@@ -6,6 +6,7 @@ import {
   draftPayload, draftIsEmpty, readDraft, draftNotice,
   DIVE_MS, EMERGE_MS, DIVE_FOV, DIVE_VEIL, BLINK_MS,
   easeInCubic, easeOutCubic, divePlan, diveFrame,
+  SYSTEM_MIN_DISTANCE, SYSTEM_MAX_DISTANCE, constellationExtent, systemFraming, revealDistance,
 } from '../dist/view-state.js';
 
 test('the stored view is normalised to exactly two states', () => {
@@ -183,5 +184,30 @@ test('the veil only brightens on the way in and only clears on the way out', () 
 test('reduced motion swaps the scene without any of it', () => {
   const frame = diveFrame({ elapsed: 0, plan: divePlan({ hasOrigin: true, reducedMotion: true }) });
   assert.deepEqual(frame, { phase: 'done', t: 1, eased: 1, veil: 0, fov: 43 });
+});
+
+test('the extent of a constellation is the farthest star from its middle', () => {
+  assert.equal(constellationExtent([]), 0);
+  assert.equal(constellationExtent([[3, 4, 0]]), 5);
+  assert.equal(constellationExtent([[0, 0, 0], [6, 8, 0], [-30, 0, 0]]), 30);
+  assert.equal(constellationExtent([null, ['a', 'b', 'c'], [1, 2]]), 0, 'junk rows are ignored');
+});
+
+test('the reveal frames the system for the lens and the viewport', () => {
+  const wide = systemFraming({ extent: 30, fov: 43, aspect: 1.6 });
+  assert.ok(wide > 60 && wide < 90, 'a 30-unit system needs a wide frame, got ' + wide);
+  assert.ok(systemFraming({ extent: 30, fov: 43, aspect: 0.6 }) > wide, 'a portrait viewport has to back off further');
+  assert.ok(systemFraming({ extent: 60, fov: 43, aspect: 1.6 }) > wide, 'a bigger system needs more room');
+  assert.equal(systemFraming({ extent: 0, fov: 43, aspect: 1.6 }), SYSTEM_MIN_DISTANCE, 'a lone star never pulls the camera inside it');
+  assert.equal(systemFraming({ extent: 10000, fov: 43, aspect: 1.6 }), SYSTEM_MAX_DISTANCE, 'the frame never runs away');
+});
+
+test('the bloom opens closer than the resting frame but outside the cloud', () => {
+  const framed = systemFraming({ extent: 30, fov: 34, aspect: 1.6 });
+  const reveal = revealDistance({ extent: 30, fov: 34, aspect: 1.6 });
+  assert.ok(reveal < framed, 'the system starts larger than its resting frame');
+  assert.ok(reveal >= 30 * 1.2, 'no star ends up behind the camera');
+  assert.ok(revealDistance({ extent: 4, fov: 43, aspect: 1.6 }) >= 4 * 1.2);
+  assert.equal(revealDistance({ extent: 10000, fov: 43, aspect: 1.6 }), SYSTEM_MAX_DISTANCE);
 });
 
