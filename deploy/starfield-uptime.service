@@ -1,0 +1,25 @@
+[Unit]
+Description=Starfield API health probe
+Documentation=file:/opt/starfield/current/README-Django迁移.md
+After=network.target starfield-django.service
+Wants=starfield-django.service
+
+[Service]
+Type=oneshot
+User=starfield
+Group=starfield
+# The hook is optional; the env file can set STARFIELD_UPTIME_HOOK.
+EnvironmentFile=-/etc/starfield/starfield.env
+Environment=STARFIELD_HEALTH_URL=http://127.0.0.1:8091/api/health
+Environment=STARFIELD_PYTHON=/opt/starfield/venv/bin/python
+ExecStart=/opt/starfield/current/deploy/uptime_check.sh
+TimeoutStartSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+# loopback only: the probe talks to 127.0.0.1:8091
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

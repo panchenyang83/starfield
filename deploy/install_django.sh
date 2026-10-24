@@ -113,11 +113,14 @@ fi
 
 # --- systemd units and timers -----------------------------------------
 for unit in starfield-django.service starfield-backup.service starfield-backup.timer \
-            starfield-maintain.service starfield-maintain.timer; do
+            starfield-maintain.service starfield-maintain.timer \
+            starfield-uptime.service starfield-uptime.timer; do
     install -m 0644 "$ROOT/deploy/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
-systemctl enable --now starfield-backup.timer starfield-maintain.timer >/dev/null
+# The probe only records failures in the journal; wire STARFIELD_UPTIME_HOOK in
+# the env file to forward them somewhere a human already looks.
+systemctl enable --now starfield-backup.timer starfield-maintain.timer starfield-uptime.timer >/dev/null
 if [ "$WITH_REDIS" = 1 ]; then systemctl enable --now redis-starfield.service; fi
 
 # --- Nginx snippets ----------------------------------------------------

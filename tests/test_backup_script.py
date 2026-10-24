@@ -73,6 +73,10 @@ class BackupScriptTests(unittest.TestCase):
     def copies(self):
         return sorted(self.dest.glob("starfield-*.sqlite3"))
 
+    def verify(self):
+        return run_script(["sh", str(SCRIPT), "--verify"], env=self.env,
+                          cwd=str(ROOT))
+
     def test_a_live_database_is_copied_consistently(self):
         self.backup()
         copies = self.copies()
@@ -123,6 +127,45 @@ class BackupScriptTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no database", output)
         self.assertFalse(self.dest.exists() and self.copies())
+
+    def test_manifest_records_a_checksum_and_verify_accepts_it(self):
+        self.backup()
+        result, output = self.verify()
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("verified", output)
+        manifests = sorted(self.dest.glob("starfield-*.manifest"))
+        self.assertEqual(len(manifests), 1)
+        body = manifests[0].read_text(encoding="utf-8")
+        self.assertIn("format=starfield-backup-v1", body)
+        self.assertIn("files_count=1", body)
+        self.assertIn("files_bytes=12", body)
+        if os.name != "nt":
+            self.assertEqual(manifests[0].stat().st_mode & 0o777, 0o600)
+
+    def test_verify_refuses_a_tampered_copy(self):
+        self.backup()
+        copy = self.copies()[0]
+        with copy.open("ab") as handle:
+            handle.write(b"junk")
+        result, output = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match", output)
+
+    def test_verify_without_a_manifest_fails(self):
+        self.dest.mkdir(parents=True)
+        result, output = self.verify()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no manifest", output)
+
+    def test_a_remote_directory_receives_the_copy_manifest_and_uploads(self):
+        offsite = self.dir / "offsite"
+        self.env["STARFIELD_BACKUP_REMOTE"] = str(offsite)
+        output = self.backup()
+        self.assertIn("copied to", output)
+        self.assertEqual(len(list(offsite.glob("starfield-*.sqlite3"))), 1)
+        self.assertEqual(len(list(offsite.glob("starfield-*.manifest"))), 1)
+        snapshot = next(offsite.glob("files-*"))
+        self.assertTrue((snapshot / "f-0123456789abcdef").is_file())
 
 
 if __name__ == "__main__":

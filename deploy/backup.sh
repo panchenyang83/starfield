@@ -6,17 +6,113 @@
 # directory is hardlinked (immutable once an upload completes), so a snapshot
 # costs almost nothing until the source file changes or is deleted.
 #
+# Every run writes a manifest next to the copy: the database checksum and the
+# upload snapshot's file count and bytes.  "backup.sh --verify" re-reads the
+# newest manifest, re-hashes the copy and runs PRAGMA integrity_check, which is
+# what a restore rehearsal (or a cron alarm) should call.
+#
 # Environment:
-#   STARFIELD_DATABASE     database to copy   (/var/lib/starfield/starfield.sqlite3)
-#   STARFIELD_BACKUP_DIR   destination        (/var/backups/starfield)
-#   STARFIELD_BACKUP_KEEP  copies to keep     (7)
-#   STARFIELD_PYTHON       interpreter        (/opt/starfield/venv/bin/python)
+#   STARFIELD_DATABASE       database to copy   (/var/lib/starfield/starfield.sqlite3)
+#   STARFIELD_BACKUP_DIR     destination        (/var/backups/starfield)
+#   STARFIELD_BACKUP_KEEP    copies to keep     (7)
+#   STARFIELD_BACKUP_REMOTE  off-host copy       (unset = local only)
+#                            A path without ":" is a plain directory (cp -a); a
+#                            value with ":" is an rclone remote (rclone copy) or,
+#                            when rclone is missing, an rsync destination.
+#   STARFIELD_PYTHON         interpreter        (/opt/starfield/venv/bin/python)
 set -eu
 
 DB=${STARFIELD_DATABASE:-/var/lib/starfield/starfield.sqlite3}
 DEST=${STARFIELD_BACKUP_DIR:-/var/backups/starfield}
 KEEP=${STARFIELD_BACKUP_KEEP:-7}
+REMOTE=${STARFIELD_BACKUP_REMOTE:-}
 PY=${STARFIELD_PYTHON:-/opt/starfield/venv/bin/python}
+
+database_hash() {
+    "$PY" - "$1" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as handle:
+    for chunk in iter(lambda: handle.read(1 << 20), b""):
+        digest.update(chunk)
+print(digest.hexdigest())
+PY
+}
+
+tree_stat() {
+    "$PY" - "$1" <<'PY'
+import os
+import sys
+
+count = 0
+total = 0
+for base, _dirs, names in os.walk(sys.argv[1]):
+    for name in names:
+        path = os.path.join(base, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        count += 1
+        total += os.path.getsize(path)
+print("%d %d" % (count, total))
+PY
+}
+
+verify() {
+    newest=$(ls -1dt "$DEST"/starfield-*.manifest 2>/dev/null | head -n 1 || true)
+    if [ -z "$newest" ]; then
+        echo "backup: no manifest in $DEST to verify" >&2
+        exit 1
+    fi
+    db_name=$(sed -n 's/^database=//p' "$newest")
+    want=$(sed -n 's/^database_sha256=//p' "$newest")
+    copy="$DEST/$db_name"
+    if [ ! -f "$copy" ]; then
+        echo "backup: $db_name from $newest is missing" >&2
+        exit 1
+    fi
+    got=$(database_hash "$copy")
+    if [ "$got" != "$want" ]; then
+        echo "backup: $copy does not match its manifest" >&2
+        exit 1
+    fi
+    "$PY" - "$copy" <<'PY'
+import sqlite3
+import sys
+
+database = sqlite3.connect(sys.argv[1])
+try:
+    result = database.execute("PRAGMA integrity_check").fetchone()[0]
+finally:
+    database.close()
+if result != "ok":
+    print("backup: integrity_check said %r" % (result,), file=sys.stderr)
+    raise SystemExit(1)
+PY
+    files_name=$(sed -n 's/^files=//p' "$newest")
+    if [ -n "$files_name" ]; then
+        snapshot="$DEST/$files_name"
+        if [ ! -d "$snapshot" ]; then
+            echo "backup: $files_name from $newest is missing" >&2
+            exit 1
+        fi
+        stats=$(tree_stat "$snapshot")
+        count=${stats% *}
+        bytes=${stats#* }
+        if [ "$count" != "$(sed -n 's/^files_count=//p' "$newest")" ] ||
+           [ "$bytes" != "$(sed -n 's/^files_bytes=//p' "$newest")" ]; then
+            echo "backup: $snapshot does not match its manifest ($count files, $bytes bytes)" >&2
+            exit 1
+        fi
+    fi
+    echo "backup: verified $newest"
+}
+
+if [ "${1:-}" = "--verify" ]; then
+    verify
+    exit 0
+fi
 
 if [ ! -f "$DB" ]; then
     echo "backup: no database at $DB" >&2
@@ -26,6 +122,7 @@ fi
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$DEST"
 out="$DEST/starfield-$stamp.sqlite3"
+manifest="$DEST/starfield-$stamp.manifest"
 
 "$PY" - "$DB" "$out" <<'PY'
 import sqlite3
@@ -45,12 +142,57 @@ PY
 chmod 0600 "$out"
 echo "backup: $out"
 
+snap=""
+count=0
+bytes=0
 files="$(dirname "$DB")/files"
 if [ -d "$files" ]; then
     snap="$DEST/files-$stamp"
     cp -al "$files" "$snap" 2>/dev/null || cp -a "$files" "$snap"
+    stats=$(tree_stat "$snap")
+    count=${stats% *}
+    bytes=${stats#* }
     echo "backup: $snap"
 fi
+
+{
+    echo 'format=starfield-backup-v1'
+    echo "stamp=$stamp"
+    echo "database=$(basename "$out")"
+    echo "database_sha256=$(database_hash "$out")"
+    if [ -n "$snap" ]; then
+        echo "files=$(basename "$snap")"
+        echo "files_count=$count"
+        echo "files_bytes=$bytes"
+    fi
+} > "$manifest"
+chmod 0600 "$manifest"
+echo "backup: $manifest"
+
+push() {
+    [ -n "$REMOTE" ] || return 0
+    for path in "$out" "$manifest" "$snap"; do
+        if [ -z "$path" ] || [ ! -e "$path" ]; then
+            continue
+        fi
+        case "$REMOTE" in
+            *:*)
+                if command -v rclone >/dev/null 2>&1; then
+                    rclone copy --checksum --stats-one-line "$path" "$REMOTE"
+                else
+                    rsync -a "$path" "$REMOTE/"
+                fi
+                ;;
+            *)
+                mkdir -p "$REMOTE"
+                cp -a "$path" "$REMOTE/"
+                ;;
+        esac
+    done
+    echo "backup: copied to $REMOTE"
+}
+
+push
 
 prune() {
     # shellcheck disable=SC2012  # names are ours and contain no whitespace
@@ -60,4 +202,5 @@ prune() {
     done
 }
 prune 'starfield-*.sqlite3'
+prune 'starfield-*.manifest'
 prune 'files-*'

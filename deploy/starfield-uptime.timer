@@ -1,0 +1,10 @@
+[Unit]
+Description=Starfield API health probe every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Unit=starfield-uptime.service
+
+[Install]
+WantedBy=timers.target

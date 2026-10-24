@@ -25,6 +25,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 7 | `feature/works` | 作品流：`GET /api/gallery`（公开的文案 / 画稿 / 互动页面 / 笔记）、列表页第三个范围「作品」 | 已提交 PR |
 | 8 | `feature/edges` | 显式引用边：`edges` 表与三个端点，空间页底部的「引用 / 被引用」面板与按搜索挑选目标 | 已提交 PR（#14） |
 | 9 | `feature/pilot` | 书房试点：`seed_demo` 把一间带 5 篇阅读笔记的示例书房写进数据库（与真实内容同路径、同权限），作品范围加类型筛选 | 已提交 PR |
+| 10 | `feature/dive` | 进入/离开星系的俯冲动画（零依赖，在既有 RAF 里做）；结构化访问日志与 `X-Request-Id`；每分钟健康探针与可选告警钩子；备份 manifest（sha256）、`--verify` 恢复演练与异地副本 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -60,6 +61,7 @@ api/deletion.py                  删除预览与级联删除
 api/views.py                     路由与响应，含静态预览、并发闸门与超时
 api/migrations/0002_space_indexes.py  --fake-initial 跳过的索引，改用幂等迁移补齐
 api/migrations/0003_performance_indexes.py 热点查询索引（接管后真实执行）
+api/request_log.py               每个请求一行结构化 JSON（隐私：不含查询串/Cookie/正文）
 api/tools.py                     只读运维面板（HTMX + Alpine）
 api/tool_urls.py                 面板路由
 api/tool_assets/                 仓库自带的 htmx.min.js / alpine.min.js
@@ -74,6 +76,8 @@ deploy/nginx-api.conf            server{} 片段：限流、转发头、拒绝 /
 deploy/backup.sh                 在线备份（sqlite3 backup API + files/ 硬链接快照）
 deploy/starfield-backup.{service,timer}    每日备份 timer
 deploy/starfield-maintain.{service,timer}  每周 optimize_database timer
+deploy/uptime_check.sh                       健康探针（每分钟，失败可转发到钩子）
+deploy/starfield-uptime.{service,timer}     探针 timer
 deploy/redis-starfield.{service,conf}      独立 Redis 实例（127.0.0.1:6380，带密码）
 backend/                         旧实现，阶段 3 之后仍可用于回滚
 ```
@@ -438,6 +442,64 @@ SQLite 版限流靠写锁串行化，多 worker 时每个进程各算一份配�
   `CSP: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'`。
 - 用户名在页面上打码（`op************`），不显示哈希、Cookie 或节点正文。
 
+## 观测：访问日志与健康探针（阶段 10）
+
+线上出问题时，旧实现只留下用户的一句“打不开”。现在有两层证据：
+
+- **结构化访问日志**（`api/request_log.py`）：每个请求一行 JSON 到 stderr（journald 收走），
+  字段固定为 `ts / req / method / path / status / ms`，响应带 `X-Request-Id`（8 位十六进制）。
+  5xx 用 ERROR 级，其余 INFO。**查询串、Cookie、正文、异常栈都不进日志**：`request.path`
+  天然不含 `?`，所以 `/tools?token=` 的令牌与找回链接都不会漏，这与旧服务注释里的隐私
+  约定一致。`STARFIELD_ACCESS_LOG=0` 关闭。筛 5xx：
+
+      journalctl -u starfield-django -o cat | grep '"status":5'
+
+  用户报障时让他提供页面响应头里的 `X-Request-Id`，就能在日志里定位那一次请求。
+- **健康探针**（`deploy/uptime_check.sh` + `starfield-uptime.{service,timer}`）：每分钟
+  请求一次 `127.0.0.1:8091/api/health`，要求 HTTP 200 且正文 `{"ok": true}`；任何失败都
+  以非零退出码写进 journal，并可执行可选钩子，把原因转发到人真的会看的地方：
+
+      # /etc/starfield/starfield.env
+      STARFIELD_UPTIME_HOOK='curl -fsS -X POST -d "text=$STARFIELD_UPTIME_MESSAGE" https://example.invalid/hook'
+
+  `STARFIELD_UPTIME_MESSAGE` 里是具体原因（`status 500`、`request failed: ...`、
+  `health payload ...`）。查看：
+
+      systemctl list-units --state=failed
+      journalctl -u starfield-uptime.service -n 20
+
+## 前端边界：`dist/` SPA 与 `/tools` 面板
+
+仓库里有两个前端，是**并列的两套渲染**，不是一个没融进另一个：
+
+| | 产品前端 `dist/` | 运维面板 `/tools` |
+| --- | --- | --- |
+| 形态 | 手写 ES module + three.js 的三维星图 SPA | Django 模板 + HTMX 2.0.4 + Alpine 3.17.5 |
+| 构建 | 无构建，浏览器直接加载 | 无构建，服务端渲染 |
+| 数据 | `fetch('/api/...')` + JSON | 服务端查库渲染 HTML 片段，HTMX 局部替换 |
+| 谁在管 | Nginx 直接发 `/var/www/starfield` 的静态文件 | gunicorn；Nginx 对公网 `/tools` 返回 404 |
+| 为什么不用 HTMX | 星空是 canvas/WebGL，HTMX 换不了画布与镜头 | 面板就是表格和数字，服务端渲染最省 |
+
+所以“框架外还有东西”指的就是 `dist/` 这层 SPA：它一直在仓库里、是产品的全部交互，
+Django 只提供 `/api`。把 SPA 改成 Django 模板会丢掉离线可用、免构建与 three.js 的实时
+交互，因此保持分离；两者共用同一份 `/api` 契约与 Cookie/CSRF 规则。
+
+### 俯冲动画（进入 / 离开星系）
+
+进入星系时镜头不再一帧硬切：`dist/view-state.js` 里的纯函数算出时间轴，
+`dist/scene.js` 的 `transition()` 在既有 RAF 里分两段执行——
+
+- 俯冲 620 ms（`easeInCubic`）：镜头沿当前视线冲到目标星位置，FOV 43°→34°，径向光晕
+  遮罩升到 0.55；
+- 在遮罩最亮的那一帧替换场景（`setNodes` + `setFilter` 仍是同步的，但已经看不见），
+  然后缓出 900 ms（`easeOutCubic`）到该星系的记忆视角或总览，光晕归零、FOV 回 43°；
+- 没有起点坐标时只闪一段 260 ms 的遮罩；`prefers-reduced-motion: reduce` 时整段跳过
+  （CSS 也隐藏遮罩）。
+
+没有引入 GSAP 或 canvas 覆盖层：前者要多 vendored 70 KB、且会引入第二个时间源；后者只能
+做装饰层，驱动不了同样的场景替换。`tests/view-state.test.mjs` 对缓动端点、换场景帧、
+遮罩单调性与 reduced-motion 有断言。
+
 ## 部署（阶段 5）
 
 生产是 `Nginx → gunicorn(127.0.0.1:8091) → Django WSGI → SQLite`。安装与切换分成两步，
@@ -496,10 +558,25 @@ unit/timer 装进 `/etc/systemd/system` 并启用两个 timer；把两个 Nginx 
 - `starfield-maintain.timer`（每周）：`manage.py optimize_database`（WAL checkpoint +
   PRAGMA optimize），不跑 `VACUUM`（它要等量空闲空间并长时间占写锁）。
 
+每份备份旁边还会写一份 `starfield-<时间戳>.manifest`：库副本的 sha256、上传快照的
+文件数与总字节。`deploy/backup.sh --verify` 会取最新一份 manifest，重新算哈希并跑
+`PRAGMA integrity_check`——这是一次真实的恢复演练，建议每周手工跑一次：
+
+    sudo -u starfield /opt/starfield/current/deploy/backup.sh --verify
+
+**异地副本**：把 `STARFIELD_BACKUP_REMOTE` 写进 env 文件，备份结束时自动推送同一份库、
+manifest 与上传快照：
+
+- 不含冒号 = 一个目录（`cp -a`，适合挂载的 NFS/USB 盘；测试里验证的就是这条路径）；
+- 含冒号 = `rclone` 远端（`rclone copy --checksum`），没有 rclone 时退回 `rsync -a`；
+- 经验法则：备份与库同机等于没有副本。脚本只清理本地保留份数，远端保留交给对象存储的
+  生命周期规则或 rclone 自己的策略。
+
 手工验证：
 
     systemctl list-timers 'starfield-*'
     sudo systemctl start starfield-backup.service && ls -l /var/backups/starfield
+    sudo -u starfield /opt/starfield/current/deploy/backup.sh --verify
 
 ### 5. 切换与回滚
 
@@ -604,7 +681,18 @@ starfield-maintain.timer`。
 - `tests/edges.test.mjs`：引用面板的前端断言——只为真实空间渲染、归属者才看到添加/移除、
   `DELETE` 带 body、挑选器有防抖与过期响应守卫、点条目调用 `go(space.id)`、手机断点单列。
 - `tests/test_backup_script.py`：`deploy/backup.sh` 用真实旧库跑一遍——副本可打开且数据完整、
-  `0600`、`files/` 快照、按保留份数清理、库不存在时失败而不是写空副本。
+  `0600`、`files/` 快照、按保留份数清理、库不存在时失败而不是写空副本；manifest 记录
+  sha256 与上传快照统计且 `--verify` 通过、副本被追加字节后 `--verify` 拒绝、没有 manifest
+  时失败、`STARFIELD_BACKUP_REMOTE` 指向目录时库/manifest/上传快照都到了异地目录。
+- `tests/test_uptime_script.py`：起一个真实 HTTP 服务，按 timer 的方式跑
+  `deploy/uptime_check.sh`——健康时退出 0；500、`{"ok": false}`、非 JSON、连不上都非零退出
+  并带上原因；`STARFIELD_UPTIME_HOOK` 会收到 `STARFIELD_UPTIME_MESSAGE`。
+- `tests/test_request_log.py`：访问日志的字段集与 `X-Request-Id` 一致、每个请求 id 不同、
+  `/tools?token=` 与 Cookie 不进日志、5xx 走 ERROR、异常照样记录后再抛出、
+  `STARFIELD_ACCESS_LOG=0` 时既无日志也无响应头。
+- `tests/view-state.test.mjs`：俯冲时间轴的五个断言——缓动端点与钳制、三态
+  `divePlan`、场景替换发生在 `DIVE_MS` 那一帧且光晕峰值等于 `DIVE_VEIL`、遮罩单调、
+  reduced-motion 直接返回 `{phase: 'done'}`。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
 
 CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
@@ -613,7 +701,8 @@ CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的
 真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例，以及搜索、作品流、引用边与示例书房的用例
 （`pip install fakeredis lupa`，仅该步骤安装）、
 两个真实 HTTP 服务器共享一套 Redis 租约的用例与 `serve.py --dev` 入口用例、
-部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本用例、`starfield/serve.py` 的
+部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本与健康探针用例、访问日志用例、
+`starfield/serve.py` 的
 真实启动探针（含 `Server` 头与尾斜杠 404）以及 gunicorn 的生产路径探针，
 最后接管既有库：造一个旧实现的库，先 `verify_legacy_schema` 再 `--fake-initial`，
 断言数据保留、`django_migrations` 正好是 `0001_initial` / `0002_space_indexes` /
