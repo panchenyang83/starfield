@@ -131,7 +131,30 @@ apt list --upgradable 2>/dev/null | grep -i nginx    # 发行版补丁状态
 
 **回滚**：升级后 nginx 起不来就 `apt install nginx=<旧版本>`（或 `dpkg -i` 缓存里的 .deb），再 `nginx -t && systemctl reload nginx`；实在不行先把 `include starfield-tls.conf` 注释掉恢复上一份可用配置。Django 侧与数据库不受影响。
 
-## 8. 日志与请求 id
+## 8. 运行时版本基线（Python / Django / PHP / Node / Go / Tomcat / Java / .NET / LiteLLM）
+
+nginx 之外的语言运行时同样会出洞，而且它们的补丁节奏和发行版不同步。仓库里只有一份基线：`deploy/runtime-baselines.tsv`，每个产品按主版本分支列出「最低已知良好补丁号」和对应的 CVE，采集日期写在文件头。
+
+```bash
+sudo starfield-runtime-doctor              # 0 = 通过, 1 = 需人工确认, 2 = 有必须处理的项
+sudo starfield-runtime-doctor --json       # 交给监控/工单，字段里带每条 CVE
+sudo starfield-runtime-doctor --patched    # 只问「到没到基线」，不再逐条列 CVE
+sudo starfield-runtime-doctor --strict     # 审计口径：低于基线的都算失败
+```
+
+脚本由 `install_django.sh` 装到 `/usr/local/sbin/`，基线表装到 `/usr/local/share/starfield/`。它只读：不装软件、不改配置、不重启。
+
+退出码的取舍值得记一下：**只有 FAIL 才是 2**。`python` 是本项目必需项（读不到版本算 WARN），而 Java / .NET / Cargo 这种「装了不等于这台机器有责」的记为 CHECK，不影响退出码；没装的记 SKIP。所以 `0` 不代表所有产品都合规，只代表没有必修项。
+
+处置：
+
+- **版本低于基线**：升到表里的最低版本（Django 用 `pip install -U "Django>=5.2.18"` 后重启；Python / PHP / Node / Go 用发行版源或官方源；Tomcat 换对应 patch 的 tarball）。
+- **表里写 `manual`**（Java / .NET / Cargo）：没有单一补丁号，按表最后一列的 CVE 去对应公告自查；Rust 生态看 RustSec。
+- **表过期了**：改 `deploy/runtime-baselines.tsv` 并更新文件头日期，跑 `python -m unittest tests.test_runtime_doctor`，格式坏了会立刻报错。
+
+基线不是「装了就必须升」的通牒 —— 它回答的是「这台机器上跑的版本有没有已知的、影响我们的洞」。上一节 `starfield-nginx-doctor` 的回答会并入本节报告里 nginx 那一行，不必跑两遍。
+
+## 9. 日志与请求 id
 
 - 访问日志：`journalctl -u starfield-django -n 200 --no-pager`（每请求一行 JSON：`ts/req/method/path/status/ms`）。
 - 关闭访问日志（压测时）：`STARFIELD_ACCESS_LOG=0` 后重启。
@@ -139,7 +162,7 @@ apt list --upgradable 2>/dev/null | grep -i nginx    # 发行版补丁状态
 - journal 上限是 500MiB / 30 天（`/etc/systemd/journald.conf.d/starfield.conf`）。
 - 探针失败：`journalctl -u starfield-uptime`；要转发到手机/群里，在 env 文件里配 `STARFIELD_UPTIME_HOOK`。
 
-## 9. 被打的时候（DDoS / 爬虫 / 扫描器）
+## 10. 被打的时候（DDoS / 爬虫 / 扫描器）
 
 先分清是哪一类，处置完全不同。
 
@@ -190,8 +213,9 @@ fail2ban-client set starfield-auth unbanip 203.0.113.9
 - 看 `deploy/backup.sh` 的 timer 是否照常跑过（`systemctl list-timers starfield-backup.timer`）；
 - 如果某个 IP 段反复来，写进 `/etc/fail2ban/jail.d/starfield.conf` 的 `ignoreip` 反面 —— 也就是保持封禁，不要加白。
 
-## 10. 发布顺序与已知边界
+## 11. 发布顺序与已知边界
 
 - 功能分支 → PR → CI 全绿 → 合并 → 上机 `switch_to_django.sh`（它自带备份与自动回滚）。
+- 运行时版本基线：`deploy/runtime-baselines.tsv`，上机先跑 `sudo starfield-runtime-doctor`（见第 8 节）。
 - 已知与旧实现的差异：HTTP/1.0、JSON 无 `Content-Length`、重复的 `Origin`/`Content-Type`/`Content-Length` 被静默接受、`Server: StarfieldAPI`。详见 `README-Django迁移.md` 的「已知差异」。
 - 静态前端由 nginx 直接托管（`/var/www/starfield`），请求根本不经过 Django。

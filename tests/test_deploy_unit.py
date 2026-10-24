@@ -38,6 +38,8 @@ NGINX_UPSTREAM = DEPLOY / "nginx-api-upstream.conf"
 NGINX_STATIC = DEPLOY / "nginx-static.conf"
 NGINX_TLS = DEPLOY / "nginx-tls.conf"
 NGINX_DOCTOR = DEPLOY / "nginx-doctor.sh"
+RUNTIME_DOCTOR = DEPLOY / "runtime-doctor.py"
+RUNTIME_BASELINES = DEPLOY / "runtime-baselines.tsv"
 JOURNALD = DEPLOY / "journald-starfield.conf"
 FAIL2BAN = DEPLOY / "fail2ban"
 FAIL2BAN_RATELIMIT = FAIL2BAN / "filter.d" / "starfield-ratelimit.conf"
@@ -583,6 +585,63 @@ class DeployUnitTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn("SKIP", output)
         self.assertIn("未安装 nginx", output)
+
+    def test_the_runtime_doctor_covers_every_runtime_we_ship(self):
+        source = text(RUNTIME_DOCTOR)
+        for product in (
+            "python",
+            "django",
+            "pip",
+            "node",
+            "php",
+            "tomcat",
+            "java",
+            "go",
+            "rustup",
+            "cargo",
+            "dotnet",
+            "litellm",
+            "nginx",
+        ):
+            self.assertIn('"%s"' % product, source)
+        self.assertIn("runtime-baselines.tsv", source)
+        self.assertIn("--json", source)
+        # 版本低只提醒；只有配置/必需项才失败
+        self.assertIn("--strict", source)
+        self.assertIn("--patched", source)
+
+    def test_the_baseline_table_names_a_patch_level_per_branch(self):
+        rows = [
+            line.split("\t")
+            for line in text(RUNTIME_BASELINES).splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        self.assertGreaterEqual(len(rows), 25)
+        for row in rows:
+            self.assertEqual(len(row), 5, row)
+            self.assertRegex(row[2], r"^(\d+\.\d+(\.\d+)*|manual)$", row)
+        table = {(row[0], row[1]): row[2] for row in rows}
+        for branch in ("3.10", "3.11", "3.12", "3.13", "3.14", "3.15"):
+            self.assertIn(("python", branch), table)
+        self.assertEqual(table[("django", "5.2")], "5.2.18")
+        self.assertEqual(table[("nginx", "1.31")], "1.31.7")
+        self.assertEqual(table[("tomcat", "11.0")], "11.0.27")
+        self.assertEqual(table[("go", "1.27")], "1.27.2")
+        self.assertEqual(table[("php", "8.4")], "8.4.27")
+        # 没有单一补丁号的运行时必须是 manual，不能编一个版本号
+        for product in ("java", "dotnet", "cargo"):
+            self.assertEqual(table[(product, "any")], "manual")
+
+    def test_installer_installs_the_runtime_doctor_and_baselines(self):
+        installer = text(INSTALL)
+        self.assertIn("runtime-baselines.tsv", installer)
+        self.assertIn("/usr/local/share/starfield/runtime-baselines.tsv", installer)
+        self.assertIn("/usr/local/sbin/starfield-runtime-doctor", installer)
+        self.assertIn("install -m 0755", installer)
+        # 装机时跑一次，但结果不阻断安装
+        # 以 if ! 调用，体检不通过也不阻断安装
+        self.assertIn("if ! /usr/local/sbin/starfield-runtime-doctor", installer)
+        self.assertIn("starfield-runtime-doctor", text(RUNBOOK))
 
     def test_shell_scripts_parse(self):
         if shutil.which("bash") is None:

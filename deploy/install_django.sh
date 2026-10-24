@@ -144,6 +144,17 @@ if ! /usr/local/sbin/starfield-nginx-doctor; then
     echo 'nginx 体检有需要确认的项；处置见 deploy/RUNBOOK.md 的「nginx 版本基线与 CVE 响应」。'
 fi
 
+# --- runtime CVEs ------------------------------------------------------
+# The interpreter and the tooling on a box drift away from what we tested
+# with; the baseline table is the one place that says which patch level is
+# the minimum known-good, and the doctor compares them.
+install -d -m 0755 /usr/local/share/starfield
+install -m 0644 "$ROOT/deploy/runtime-baselines.tsv" /usr/local/share/starfield/runtime-baselines.tsv
+install -m 0755 "$ROOT/deploy/runtime-doctor.py" /usr/local/sbin/starfield-runtime-doctor
+if ! /usr/local/sbin/starfield-runtime-doctor; then
+    echo '运行环境体检有需要确认的项；处置见 deploy/RUNBOOK.md 的「运行时版本基线」。'
+fi
+
 # --- fail2ban ----------------------------------------------------------
 # Optional: the edge answers 429 long before Django sees the request, so a
 # ban has to be driven from the nginx access log.  The jails only touch
