@@ -27,9 +27,13 @@ UPTIME_SERVICE = DEPLOY / "starfield-uptime.service"
 UPTIME_TIMER = DEPLOY / "starfield-uptime.timer"
 UPTIME_SCRIPT = DEPLOY / "uptime_check.sh"
 BACKUP_SCRIPT = DEPLOY / "backup.sh"
+ROLLBACK = DEPLOY / "rollback_to_legacy.sh"
+RUNBOOK = DEPLOY / "RUNBOOK.md"
 REDIS_CONF = DEPLOY / "redis-starfield.conf"
 NGINX_HTTP = DEPLOY / "nginx-http.conf"
 NGINX_API = DEPLOY / "nginx-api.conf"
+NGINX_STATIC = DEPLOY / "nginx-static.conf"
+JOURNALD = DEPLOY / "journald-starfield.conf"
 GUNICORN = ROOT / "starfield" / "gunicorn_conf.py"
 
 
@@ -260,6 +264,60 @@ class DeployUnitTests(unittest.TestCase):
         self.assertIn("/etc/redis/starfield.conf", unit)
         self.assertIn("ReadWritePaths=/var/lib/redis/starfield", unit)
 
+    def test_rollback_script_returns_the_port_to_the_old_unit(self):
+        body = text(ROLLBACK)
+        # Both units bind 8091, so the old one may only start after the new
+        # one has stopped.
+        self.assertIn("systemctl disable --now starfield-django", body)
+        self.assertIn("systemctl enable --now starfield-api", body)
+        self.assertIn("starfield-api.service", body)
+        self.assertIn("--dry-run", body)
+        # It must refuse to "roll back" to a unit that was never installed.
+        self.assertIn("没有可回退的目标", body)
+        self.assertIn("/api/health", body)
+        self.assertIn("django_migrations", body)
+
+    def test_the_runbook_covers_every_incident_we_can_hand_over(self):
+        body = text(RUNBOOK)
+        for needle in ("/api/readyz", "rollback_to_legacy.sh", "backup.sh --verify",
+                       "journalctl -u starfield-django", "X-Request-Id",
+                       "starfield:gate:", "503 code=busy", "503 code=storage",
+                       "systemctl list-timers"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, body)
+
+    def test_the_static_site_carries_its_own_security_headers(self):
+        body = text(NGINX_STATIC)
+        self.assertIn("location /", body)
+        self.assertIn("root /var/www/starfield", body)
+        # The SPA routes with location.hash, so an unknown path is a real 404 --
+        # the same answer the development preview gives.
+        self.assertIn("try_files $uri $uri/ =404", body)
+        self.assertIn("Strict-Transport-Security", body)
+        self.assertIn("frame-ancestors 'none'", body)
+        self.assertIn("script-src 'self'", body)
+        self.assertIn("object-src 'none'", body)
+        # The static fragment must never proxy: /api/ has its own location.
+        self.assertNotIn("proxy_pass", body)
+
+    def test_the_journal_is_bounded_and_keeps_incident_lines(self):
+        body = text(JOURNALD)
+        self.assertIn("SystemMaxUse=", body)
+        self.assertIn("SystemKeepFree=", body)
+        self.assertIn("MaxRetentionSec=", body)
+        # The access log is one line per request; the stock burst limit would
+        # drop exactly the lines that explain an incident.
+        self.assertIn("RateLimitBurst=", body)
+        installer = text(INSTALL)
+        self.assertIn("journald-starfield.conf", installer)
+        self.assertIn("/etc/systemd/journald.conf.d", installer)
+
+    def test_installer_installs_the_static_snippet(self):
+        body = text(INSTALL)
+        self.assertIn("nginx-static.conf", body)
+        self.assertIn("/etc/nginx/snippets/starfield-static.conf", body)
+        self.assertIn("rollback_to_legacy.sh", body)
+
     def test_shell_scripts_parse(self):
         if shutil.which("bash") is None:
             self.skipTest("no bash to syntax-check the scripts")
@@ -273,7 +331,8 @@ class DeployUnitTests(unittest.TestCase):
             self.skipTest("cannot spawn bash here: %s" % (error,))
         if probe.returncode not in (0, 2):
             self.skipTest("bash is not usable here")
-        for script in (INSTALL, INSTALL_LEGACY, SWITCH, BACKUP_SCRIPT, UPTIME_SCRIPT):
+        for script in (INSTALL, INSTALL_LEGACY, SWITCH, BACKUP_SCRIPT, UPTIME_SCRIPT,
+                       ROLLBACK):
             with self.subTest(script=script.name):
                 result = subprocess.run(["bash", "-n", str(script)],
                                         stdout=subprocess.DEVNULL,
