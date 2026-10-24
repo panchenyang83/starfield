@@ -30,14 +30,21 @@ alert() {
 message=$("$PY" - "$URL" <<'PY' 2>&1
 import json
 import sys
+import urllib.error
 import urllib.request
 
 url = sys.argv[1]
 request = urllib.request.Request(url, headers={"User-Agent": "starfield-uptime"})
+# urlopen raises HTTPError for any 4xx/5xx, so those must be reported as a
+# status -- "request failed: HTTP Error 500" hides whether the service is
+# broken or simply refusing us.
 try:
     with urllib.request.urlopen(request, timeout=5) as response:
         status = response.status
         body = response.read(4096).decode("utf-8", "replace")
+except urllib.error.HTTPError as error:
+    print("status %d" % error.code, file=sys.stderr)
+    raise SystemExit(1)
 except Exception as error:
     print("request failed: %s" % (error,), file=sys.stderr)
     raise SystemExit(1)
