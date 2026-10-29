@@ -46,8 +46,9 @@ def closed_port():
         probe.close()
 
 
-# The child is a tiny worker: it takes the heavy slot, records that it is the
-# only holder, holds it for a moment and releases.  Two of these run at once.
+# The child is a tiny worker: it takes one heavy slot, records that the number
+# of holders never passes the shared limit, holds it for a moment and releases.
+# More children than slots run at once, so a per-process limit would overshoot.
 CHILD = """
 import os, sys, time
 sys.path.insert(0, sys.argv[1])
@@ -56,12 +57,13 @@ from starfield import gate
 backend = gate.RedisBackend(os.environ["STARFIELD_WIRE_URL"])
 gate.configure(backend)
 inside = backend.client
+limit = gate.HEAVY_LIMIT
 for _ in range(4):
     handle = gate.HEAVY.acquire(timeout=5)
     if handle is None:
         print("timeout")
         sys.exit(7)
-    if inside.incr("wire:inside") != 1:
+    if int(inside.incr("wire:inside")) > limit:
         print("overlap")
         sys.exit(8)
     time.sleep(0.15)
@@ -123,14 +125,17 @@ class WireCase(unittest.TestCase):
         # The username bucket must not have been touched by the rejected attempt.
         self.assertIsNone(self.raw.get(limits.bucket("user:tester_1")))
 
-    def test_the_heavy_slot_is_one_across_connections(self):
-        handle = gate.HEAVY.acquire(timeout=0)
-        self.assertIsNotNone(handle)
-        self.assertEqual(self.raw.zcard(gate.RedisBackend.key("heavy")), 1)
-        # A second acquisition, from a freshly built client, sees the lease.
+    def test_the_heavy_slots_are_shared_across_connections(self):
+        # More than one: GET /api/session is a heavy request, so a single slot
+        # made two people opening the site wait for each other.
+        held = [gate.HEAVY.acquire(timeout=0) for _ in range(gate.HEAVY_LIMIT)]
+        self.assertTrue(all(held))
+        self.assertEqual(self.raw.zcard(gate.RedisBackend.key("heavy")), gate.HEAVY_LIMIT)
+        # A freshly built client sees the same leases.
         other = gate.Gate("heavy", gate.HEAVY_LIMIT)
         self.assertIsNone(other.acquire(timeout=0))
-        gate.HEAVY.release(handle)
+        for handle in held:
+            gate.HEAVY.release(handle)
         self.assertEqual(self.raw.zcard(gate.RedisBackend.key("heavy")), 0)
         second = other.acquire(timeout=0)
         self.assertIsNotNone(second)
@@ -188,7 +193,7 @@ class WireCase(unittest.TestCase):
 
 @requires_redis
 class CrossProcessCase(unittest.TestCase):
-    """Two processes, one slot: the reason the gate moved out of the process."""
+    """Two processes, one limit: the reason the gate moved out of the process."""
 
     @classmethod
     def setUpClass(cls):
@@ -202,14 +207,14 @@ class CrossProcessCase(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
 
-    def test_two_workers_never_hold_the_heavy_slot_together(self):
+    def test_two_workers_never_exceed_the_shared_heavy_limit(self):
         env = dict(os.environ, STARFIELD_WIRE_URL=self.url)
         # Redirect to files instead of pipes: a sandboxed Windows host denies
         # CreatePipe to the test runner, and files work everywhere.
         workdir = tempfile.mkdtemp(prefix="wire-child-")
         children = []
         try:
-            for index in range(2):
+            for index in range(gate.HEAVY_LIMIT + 1):
                 out_path = os.path.join(workdir, "out%d.txt" % index)
                 err_path = os.path.join(workdir, "err%d.txt" % index)
                 with open(out_path, "w") as out, open(err_path, "w") as err:

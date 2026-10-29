@@ -19,6 +19,8 @@
 #                            A path without ":" is a plain directory (cp -a); a
 #                            value with ":" is an rclone remote (rclone copy) or,
 #                            when rclone is missing, an rsync destination.
+#   STARFIELD_BACKUP_MIN_FREE_MB  free space the destination must keep (512)
+#   STARFIELD_BACKUP_MAX_MB  total size of the kept snapshots (4096, 0 = no cap)
 #   STARFIELD_PYTHON         interpreter        (/opt/starfield/venv/bin/python)
 set -eu
 
@@ -26,6 +28,8 @@ DB=${STARFIELD_DATABASE:-/var/lib/starfield/starfield.sqlite3}
 DEST=${STARFIELD_BACKUP_DIR:-/var/backups/starfield}
 KEEP=${STARFIELD_BACKUP_KEEP:-7}
 REMOTE=${STARFIELD_BACKUP_REMOTE:-}
+MIN_FREE_KB=$(( ${STARFIELD_BACKUP_MIN_FREE_MB:-512} * 1024 ))
+MAX_KB=$(( ${STARFIELD_BACKUP_MAX_MB:-4096} * 1024 ))
 PY=${STARFIELD_PYTHON:-/opt/starfield/venv/bin/python}
 
 database_hash() {
@@ -119,8 +123,22 @@ if [ ! -f "$DB" ]; then
     exit 1
 fi
 
-stamp=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$DEST"
+
+# A backup that fills the disk takes the service down with it: SQLite cannot
+# commit, uploads start answering 507 and readiness flips to "down".  Refuse
+# to start unless the destination can hold the copy (2x the database: the
+# snapshot plus WAL-sized headroom) and still keep the reserve the service
+# runs on.
+DB_KB=$(( $(wc -c < "$DB") / 1024 + 1 ))
+NEED_KB=$(( DB_KB * 2 + MIN_FREE_KB ))
+FREE_KB=$(df -Pk "$DEST" 2>/dev/null | awk 'NR == 2 {print $4}')
+if [ -n "${FREE_KB:-}" ] && [ "$FREE_KB" -lt "$NEED_KB" ]; then
+    echo "backup: only ${FREE_KB} KiB free at $DEST, need about ${NEED_KB} KiB" >&2
+    exit 1
+fi
+
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
 out="$DEST/starfield-$stamp.sqlite3"
 manifest="$DEST/starfield-$stamp.manifest"
 
@@ -148,7 +166,11 @@ bytes=0
 files="$(dirname "$DB")/files"
 if [ -d "$files" ]; then
     snap="$DEST/files-$stamp"
-    cp -al "$files" "$snap" 2>/dev/null || cp -a "$files" "$snap"
+    # Create the snapshot directory first and copy its contents into it: some
+    # cp implementations (MSYS) create files-<stamp>/files/ when the target
+    # does not exist yet, which breaks verify and the restore layout.
+    mkdir -p "$snap"
+    cp -al "$files/." "$snap/" 2>/dev/null || cp -a "$files/." "$snap/"
     stats=$(tree_stat "$snap")
     count=${stats% *}
     bytes=${stats#* }
@@ -171,23 +193,31 @@ echo "backup: $manifest"
 
 push() {
     [ -n "$REMOTE" ] || return 0
+    # "host:path" is a remote, a plain path is local.  A single letter followed
+    # by a colon is a Windows drive (C:\...), not a host.
+    is_remote=0
+    case "$REMOTE" in
+        [A-Za-z]:*) is_remote=0 ;;
+        *:*) is_remote=1 ;;
+    esac
     for path in "$out" "$manifest" "$snap"; do
         if [ -z "$path" ] || [ ! -e "$path" ]; then
             continue
         fi
-        case "$REMOTE" in
-            *:*)
-                if command -v rclone >/dev/null 2>&1; then
-                    rclone copy --checksum --stats-one-line "$path" "$REMOTE"
-                else
-                    rsync -a "$path" "$REMOTE/"
-                fi
-                ;;
-            *)
-                mkdir -p "$REMOTE"
-                cp -a "$path" "$REMOTE/"
-                ;;
-        esac
+        if [ "$is_remote" -eq 1 ]; then
+            if command -v rclone >/dev/null 2>&1; then
+                rclone copy --checksum --stats-one-line "$path" "$REMOTE"
+            elif command -v rsync >/dev/null 2>&1; then
+                rsync -a "$path" "$REMOTE/"
+            else
+                # Never report a successful backup that never left the box.
+                echo "backup: no rclone or rsync to reach $REMOTE" >&2
+                exit 1
+            fi
+        else
+            mkdir -p "$REMOTE"
+            cp -a "$path" "$REMOTE/"
+        fi
     done
     echo "backup: copied to $REMOTE"
 }
@@ -204,3 +234,31 @@ prune() {
 prune 'starfield-*.sqlite3'
 prune 'starfield-*.manifest'
 prune 'files-*'
+
+# Size, not only count: the database grows, so seven copies of a 200 MiB
+# database are 1.4 GiB of the same disk the service writes to.  Snapshots are
+# removed oldest-first as whole sets (database, manifest, uploads), and the
+# newest set is always kept even when it alone is over budget.
+prune_size() {
+    [ "$MAX_KB" -gt 0 ] || return 0
+    guard=0
+    while [ "$guard" -lt 1000 ]; do
+        guard=$((guard + 1))
+        total=$(du -sk "$DEST" 2>/dev/null | awk 'NR == 1 {print $1}')
+        [ -n "${total:-}" ] || return 0
+        [ "$total" -le "$MAX_KB" ] && return 0
+        count=$(ls -1 "$DEST"/starfield-*.sqlite3 2>/dev/null | wc -l)
+        [ "$count" -le 1 ] && return 0
+        # shellcheck disable=SC2012  # names are ours and contain no whitespace
+        oldest=$(ls -1dt "$DEST"/starfield-*.sqlite3 2>/dev/null | tail -n 1)
+        [ -n "$oldest" ] || return 0
+        base=$(basename "$oldest")
+        old_stamp=${base#starfield-}
+        old_stamp=${old_stamp%.sqlite3}
+        rm -rf -- "$DEST/starfield-$old_stamp.sqlite3" \
+                 "$DEST/starfield-$old_stamp.manifest" \
+                 "$DEST/files-$old_stamp"
+        echo "backup: pruned snapshot $old_stamp (over ${MAX_KB} KiB)"
+    done
+}
+prune_size

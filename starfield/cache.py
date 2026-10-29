@@ -17,6 +17,7 @@ turn into a 500.
 """
 import json
 import os
+import random
 import sys
 import threading
 
@@ -69,6 +70,21 @@ def enabled():
     return client() is not None
 
 
+def _ttl(seconds):
+    """Expire a little early, by a random amount.
+
+    Every request that stores the same subject at the same moment would
+    otherwise expire at the same moment, and the next burst of traffic would
+    all miss together and hit SQLite together.  Jitter (always downward, so a
+    value never outlives the constant the tests and the docs promise) spreads
+    the refill over a fifth of the window at no extra query cost.
+    """
+    seconds = int(seconds)
+    if seconds <= 1:
+        return max(1, seconds)
+    return max(1, seconds - random.randint(0, max(1, seconds // 5)))
+
+
 def _call(operation, default=None):
     connection = client()
     if connection is None:
@@ -99,7 +115,7 @@ def store(name, value, ttl=TTL):
         # Encoding happens here rather than inside the connection so an
         # unserialisable value is a miss, never a 500.
         return
-    _call(lambda connection: connection.set(PREFIX + name, encoded, ex=ttl))
+    _call(lambda connection: connection.set(PREFIX + name, encoded, ex=_ttl(ttl)))
 
 
 def load(name):
@@ -132,7 +148,7 @@ def mark_dead(name):
     worker, and it outlives the entry it masks.
     """
     _call(lambda connection: connection.set(PREFIX + "dead:" + name, "1",
-                                            ex=TOMBSTONE_TTL))
+                                            ex=_ttl(TOMBSTONE_TTL)))
 
 
 def is_dead(name):

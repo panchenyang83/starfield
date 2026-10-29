@@ -8,20 +8,27 @@ from starfield import gate
 from .http import json_response
 
 
+#: Liveness and readiness probes are what decides whether the box is healthy;
+#: they must never queue behind a burst of user traffic, and the uptime timer
+#: runs one every minute.
+PROBES = ("/api/health", "/api/readyz")
+
+
 class GateMiddleware:
     """The worker slot, shared by every gunicorn worker.
 
     `starfield/serve.py` caps its own threads, but gunicorn runs several
-    processes and each would allow four requests at once.  With Redis
-    configured the gate is global; without it this middleware stays out of the
-    way, because a single process is already capped by the server class.
+    processes; with Redis configured the slot count is global and sized from
+    the deployment (starfield/capacity.py), without it this middleware stays
+    out of the way because a single process is already capped by the server
+    class.
     """
 
     def __init__(self, get_response):
         self.get_response = get_response
 
     def __call__(self, request):
-        if not gate.redis_configured():
+        if request.path in PROBES or not gate.redis_configured():
             return self.get_response(request)
         handle = gate.WORKER.acquire(timeout=0)
         if handle is None:

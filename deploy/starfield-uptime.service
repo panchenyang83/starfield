@@ -10,7 +10,7 @@ User=starfield
 Group=starfield
 # The hook is optional; the env file can set STARFIELD_UPTIME_HOOK.
 EnvironmentFile=-/etc/starfield/starfield.env
-Environment=STARFIELD_HEALTH_URL=http://127.0.0.1:8091/api/health
+Environment=STARFIELD_HEALTH_URL=http://127.0.0.1:8091/api/readyz
 Environment=STARFIELD_PYTHON=/opt/starfield/venv/bin/python
 ExecStart=/opt/starfield/current/deploy/uptime_check.sh
 TimeoutStartSec=30

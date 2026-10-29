@@ -15,15 +15,18 @@ and a list is SQLite-bound, so a handful of threads per process keeps the box
 busy without forking one process per CPU on a small VPS.  The heavy gate in
 starfield/gate.py is what serialises the expensive writes, across processes.
 """
-import multiprocessing
 import os
+
+from starfield import capacity
 
 bind_host = os.environ.get("STARFIELD_BIND", "127.0.0.1")
 bind_port = os.environ.get("STARFIELD_PORT", "8091")
 bind = bind_host + ":" + bind_port
 
-workers = int(os.environ.get("STARFIELD_WORKERS") or max(2, min(4, multiprocessing.cpu_count())))
-threads = int(os.environ.get("STARFIELD_THREADS") or 4)
+# One source of truth for the numbers the request gates also read, so the
+# gate can never be smaller than the capacity gunicorn was told to run.
+workers = capacity.workers()
+threads = capacity.threads()
 worker_class = "gthread"
 
 timeout = 30

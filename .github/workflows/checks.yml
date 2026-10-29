@@ -52,6 +52,8 @@ jobs:
         run: python -m unittest tests.test_db_tuning -v
       - name: Search over galaxies and public spaces
         run: python -m unittest tests.test_search_django -v
+      - name: Search index (FTS5 trigram, LIKE fallback)
+        run: python -m unittest tests.test_search_fts -v
       - name: Recent public works
         run: python -m unittest tests.test_gallery_django -v
       - name: Explicit references between spaces
@@ -76,7 +78,11 @@ jobs:
           print("runtime doctor:", report["summary"], "exit", report["exit"])
           PY
       - name: Shared request gates
-        run: python -m unittest tests.test_gate -v
+        run: |
+          python -m unittest tests.test_gate -v
+          # The limits follow the Gunicorn process model instead of the old
+          # single-process constants.
+          python -m unittest tests.test_capacity -v
       - name: Session and graph cache, atomic limits
         run: python -m unittest tests.test_cache_limits -v
       - name: Redis scripts under real Lua, cached HTTP paths, real socket
@@ -165,7 +171,8 @@ jobs:
           # fake-initial never executes the AddIndex/AddConstraint inside 0001.
           assert sorted(db.execute("SELECT app, name FROM django_migrations").fetchall()) == [
               ("api", "0001_initial"), ("api", "0002_space_indexes"),
-              ("api", "0003_performance_indexes"), ("api", "0004_edge")]
+              ("api", "0003_performance_indexes"), ("api", "0004_edge"),
+              ("api", "0005_search_indexes")]
           indexes = {}
           for _seq, name, unique, _origin, _partial in db.execute('PRAGMA index_list("spaces")'):
               columns = tuple(row[2] for row in db.execute('PRAGMA index_info("%s")' % name))
@@ -185,6 +192,20 @@ jobs:
           edge_indexes = {row[0] for row in db.execute(
               "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='edges'")}
           assert {"edges_source", "edges_target"} <= edge_indexes, edge_indexes
+          # 0005 builds the FTS5 trigram indexes when the SQLite build supports
+          # them, and records the migration even when it does not (search then
+          # keeps the LIKE scan).
+          fts = {row[0] for row in db.execute(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%_search'")}
+          if fts:
+              assert fts == {"node_search", "space_search"}, fts
+              triggers = {row[0] for row in db.execute(
+                  "SELECT name FROM sqlite_master WHERE type='trigger'")}
+              assert {"node_search_ai", "node_search_au", "node_search_ad",
+                      "space_search_ai", "space_search_au", "space_search_ad"} <= triggers, triggers
+          else:
+              print("sqlite", db.execute("SELECT sqlite_version()").fetchone(),
+                    "has no trigram tokenizer")
           tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
           expected = {"users", "sessions", "nodes", "deleted_nodes", "rate_limits", "spaces",
                       "space_files", "space_uploads", "file_gc", "edges", "django_migrations"}

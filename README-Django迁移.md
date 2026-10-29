@@ -31,6 +31,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 13 | `feature/abuse` | 边缘抗滥用：四档限流（api / auth / expensive / static）、慢速请求超时、扫描器与敏感路径 404、方法白名单、robots.txt、爬虫 1r/s、下载限速；超限从 503 改 429（前端会退避重试） | 已提交 PR（#20） |
 | 14 | `feature/abuse-quota` | 应用层配额（search 40/min、gallery 120/min，只在 Redis 可用时计数）+ fail2ban 两个 jail（429 洪泛、401 撞库）+ Cloudflare realip 文档与「被打的时候」运维小节 | 已提交 PR（#21） |
 | 15 | `feature/runtime-cve` | 运行时 CVE 基线表（Python / Django / pip / Node / PHP / Tomcat / Java / Go / Rust / .NET / LiteLLM / nginx，按 used/dev/unused 标注本项目是否使用）与只读体检脚本，装机时自动跑一次 | 已提交 PR（#22） |
+| 16 | `feature/stability` | 稳定性加固：容量单一来源（闸门槽数与 workers×threads 对齐）、探针不排队、uptime 改探就绪、备份的空间与体积守护、FTS5 trigram 搜索索引（老 SQLite 自动跳过）、缓存 TTL 抖动、下载限速与 `MemoryHigh`、前端重试加抖动 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -46,6 +47,7 @@ starfield/testing.py             契约测试用的真 HTTP 服务器工厂
 starfield/server.py              wsgiref 服务器与请求处理器（serve.py 与测试共用）
 starfield/wsgi.py                WSGI 入口，gunicorn 加载它
 starfield/gunicorn_conf.py       生产容量参数（workers/threads/超时/日志），按 CPU 自适应
+starfield/capacity.py            容量单一来源：workers/threads 与三道闸门的槽数（环境变量可覆盖）
 starfield/gate.py                跨进程闸门：Redis 租约，无 Redis 时退回进程内信号量
 starfield/cache.py               可选 Redis 缓存：会话条目、星图条目、代际计数器
 api/limits.py                    Redis 原子限流（单条 Lua），无 Redis 时退回 SQLite
@@ -66,6 +68,7 @@ api/deletion.py                  删除预览与级联删除
 api/views.py                     路由与响应，含静态预览、并发闸门与超时
 api/migrations/0002_space_indexes.py  --fake-initial 跳过的索引，改用幂等迁移补齐
 api/migrations/0003_performance_indexes.py 热点查询索引（接管后真实执行）
+api/migrations/0005_search_indexes.py      FTS5 trigram 搜索索引与触发器（不支持时跳过，搜索退回 LIKE）
 api/readiness.py                 就绪探针：库可写、迁移补齐、磁盘余量、上传目录、Redis
 api/request_log.py               每个请求一行结构化 JSON（隐私：不含查询串/Cookie/正文）
 api/tools.py                     只读运维面板（HTMX + Alpine）
@@ -475,14 +478,16 @@ SQLite 版限流靠写锁串行化，多 worker 时每个进程各算一份配�
 
   用户报障时让他提供页面响应头里的 `X-Request-Id`，就能在日志里定位那一次请求。
 - **健康探针**（`deploy/uptime_check.sh` + `starfield-uptime.{service,timer}`）：每分钟
-  请求一次 `127.0.0.1:8091/api/health`，要求 HTTP 200 且正文 `{"ok": true}`；任何失败都
-  以非零退出码写进 journal，并可执行可选钩子，把原因转发到人真的会看的地方：
+  请求一次 `127.0.0.1:8091/api/readyz`（阶段 16 从 `/api/health` 改过来：活着的进程也可能
+  满盘或欠迁移，那正是该告警的时刻），要求 HTTP 200 且正文 `{"ok": true}`；`status` 为
+  `degraded` 时打印进 journal 但算通过（可选件坏了不该半夜叫醒人）。任何失败都以非零
+  退出码写进 journal，并可执行可选钩子，把原因转发到人真的会看的地方：
 
       # /etc/starfield/starfield.env
       STARFIELD_UPTIME_HOOK='curl -fsS -X POST -d "text=$STARFIELD_UPTIME_MESSAGE" https://example.invalid/hook'
 
-  `STARFIELD_UPTIME_MESSAGE` 里是具体原因（`status 500`、`request failed: ...`、
-  `health payload ...`）。查看：
+  `STARFIELD_UPTIME_MESSAGE` 里是具体原因（`status 503 database=down,migrations=pending`、
+  `request failed: ...`、`health payload ...`）。查看：
 
       systemctl list-units --state=failed
       journalctl -u starfield-uptime.service -n 20
@@ -521,6 +526,29 @@ Redis 异常类型）**只给回环请求**：带 `X-Forwarded-For` 的请求（
   就该真 404，因此是 `try_files $uri $uri/ =404`，不是回退到 index.html。
 - `deploy/journald-starfield.conf`：`SystemMaxUse=500M`、保留 30 天。访问日志每请求一行，
   默认 `RateLimitBurst` 在负载下会丢的恰好是解释事故的那几行，所以提到 20000。
+
+## 稳定性加固（阶段 16）
+
+按「并发一高会先坏在哪里」逐条体检后补的一轮。表里左边是担心的症状，右边是现在真正的边界，
+以及还剩什么。**没有为了好看而加组件**：新增的只有两张 FTS5 虚表、`capacity.py` 一处推导、
+几行脚本守护和一些数值。
+
+| 风险 | 现在的防护 | 本次补充 / 残余 |
+| --- | --- | --- |
+| 写锁 | WAL + `busy_timeout=5000` + `BEGIN IMMEDIATE`；写入口只有 `STARFIELD_HEAVY_LIMIT` 个并发，取不到槽 5 秒后回 503 `busy` 并给 `Retry-After: 3` | 全库写串行是 SQLite 的天花板，不是缺陷。WAL 按 `wal_autocheckpoint=2000`（约 8 MiB）自动截断，`optimize_database` 再补一次 checkpoint |
+| 慢查询 | 星图列表 2 次查询、8 个热点索引、公开列表 `LIMIT 501` | `GET /api/search` 原来对 `nodes.summary_data` 和 `spaces.title,payload` 做 `LIKE '%q%'` 全表扫。`0005_search_indexes` 建 `node_search` / `space_search` 两张 FTS5 虚表（`trigram`，等价于大小写折叠的子串匹配），6 个触发器跟着 insert/update/delete 同步；**少于 3 个字符仍走 LIKE**（trigram 做不到），虚表缺失或 SQLite 不支持时整体退回 LIKE |
+| 缓存击穿 | 缓存只是优化：miss 回 SQLite、0.5 秒连接超时、任何异常当未命中、Redis 挂了闸门降级为进程内槽位 | 过期时间改为**向下抖动**（最多 `ttl/5`），同一批写入不会在同一秒集体失效；墓碑 TTL 仍严格大于会话 TTL。没做 singleflight：同 key 并发 miss 会各查一次库，但那是一次主键查询 |
+| 磁盘写满 | journald 500 MiB / 保底 1 GiB；上传预留 1 GiB（`507 disk_full`）；`readyz` 余量不足转 503；Nginx 下载不落临时文件 | 备份写前先查空间（`STARFIELD_BACKUP_MIN_FREE_MB`+2×库）并有体积预算（`STARFIELD_BACKUP_MAX_MB`，按最旧整组删）；`uptime` 改探 `/api/readyz`，磁盘掉到阈值会真的告警 |
+| 同步阻塞 | 没有发邮件、没有外部 HTTP 调用；请求体读取 15 秒超时；scrypt 只在 `STARFIELD_AUTH_LIMIT` 个并发里跑 | 不需要队列。真要做异步任务（邮件、缩略图）就另起进程读表，不要塞进 web 线程 |
+| 进程耗尽 | 四档 `limit_req` + `limit_conn`、爬虫 UA 压到 1r/s、gunicorn `timeout=30`、`max_requests=2000` | 全站并发闸门原来写死 4，而 gunicorn 有 workers×threads=16 个线程位 → 第 5 个请求就被拒。现在槽数由 `starfield/capacity.py` 推导；`/api/health` 与 `/api/readyz` **不排队**，过载时探针不会跟着报错 |
+| 内存泄漏 | `max_requests=2000`（±200 抖动）定期回收 worker、`MemoryMax=50%` | 加 `MemoryHigh=40%`：软上限让内核先回收，而不是让 OOM killer 挑中持有监听 socket 的 master。没有 RSS 曲线告警，`MemoryHigh` 就是那条线 |
+| 带宽打满 | 单文件 50 MiB、账号 500 MiB、`limit_rate 8m` | `/api/files/` 单独 `limit_conn 4` + `limit_rate 2m`：原来 8m × 通用 20 并发 ≈ 160 MB/s 单个客户端，能把上行打满 |
+| 请求泛滥 | 保存/上传/删除时按钮 `busy` 禁用；搜索框 400 ms 防抖；503/429 退避重试 | 重试**加抖动**、最多 2 次、只对幂等方法（`GET/HEAD/PUT/DELETE`）：原来固定 3 次且无抖动，过载时每个客户端把负载放大到 3 倍 |
+
+容量相关的三个变量（`STARFIELD_WORKER_LIMIT` / `STARFIELD_HEAVY_LIMIT` / `STARFIELD_AUTH_LIMIT`）
+见「部署 → 3. 容量」；搜索索引的行为与「少于 3 个字符退回 LIKE」由 `tests/test_search_fts.py`
+守，容量推导由 `tests/test_capacity.py` 守。
+
 ## 前端边界：`dist/` SPA 与 `/tools` 面板
 
 仓库里有两个前端，是**并列的两套渲染**，不是一个没融进另一个：
@@ -755,10 +783,17 @@ nginx 那一行会调用 `starfield-nginx-doctor`，两个脚本不需要分别�
 | --- | --- | --- |
 | `STARFIELD_WORKERS` | CPU 数，夹在 2..4 | 进程数；SQLite 写串行，多于 4 收益很小 |
 | `STARFIELD_THREADS` | 4 | 每进程线程数（`gthread`）：登录等 scrypt、上传等 socket |
+| `STARFIELD_WORKER_LIMIT` | `max(4, workers×threads)` | 全站并发闸门（Redis 租约）。**低于线程总数就会把本该能服务的请求拒成 503**：单进程时代这里是 4，在 4×4 的 gunicorn 下等于白白丢掉 12 个线程位 |
+| `STARFIELD_HEAVY_LIMIT` | `2` | 重请求闸门：`PUT /api/me/node`、`GET /api/session`、登录、改密、`spaces/` 与 `uploads/` 前缀、`GET /api/nodes/<id>`；取不到槽 5 秒后 503 `busy` |
+| `STARFIELD_AUTH_LIMIT` | `2` | 登录/注册/改密的 scrypt 并发（约 100–200 ms/次，CPU 密集） |
 | `STARFIELD_PORT` / `STARFIELD_BIND` | `8091` / `127.0.0.1` | 只绑回环，公网由 Nginx 进 |
 | `STARFIELD_LOG_LEVEL` | `info` | 访问日志走 journald |
 
-单元里 `MemoryMax=50%`（按物理内存），因为服务器规格还没定；`max_requests=2000`
+五处推导集中在 `starfield/capacity.py`，`gunicorn_conf.py` 与 `starfield/gate.py` 都读它，
+所以「进程模型」和「闸门槽数」不会再各说各话。
+
+单元里 `MemoryMax=50%`（按物理内存），因为服务器规格还没定；`MemoryHigh=40%` 是软上限，
+让内核先回收而不是让 OOM killer 挑中持有监听 socket 的 master；`max_requests=2000`
 （±200 抖动）让 worker 定期回收，慢泄漏不会无限增长。
 
 ### 4. 备份与维护
@@ -768,7 +803,10 @@ nginx 那一行会调用 `starfield-nginx-doctor`，两个脚本不需要分别�
 - `starfield-backup.timer`（每日，`RandomizedDelaySec=1h`，`Persistent=true`）：
   `deploy/backup.sh` 用 `sqlite3` 的在线备份 API 拷库（服务不停机、不会拿到半个 WAL），
   备份文件 `0600`；`files/` 用硬链接快照（上传完成后不再改写，几乎不占空间）；
-  保留 7 份，旧的自动删。
+  保留 7 份，旧的自动删。写之前先看空间：`STARFIELD_BACKUP_MIN_FREE_MB`（默认 512）
+  之外还要预留 2×库大小的余量，不够就立刻失败并说清差多少——满盘时写备份只会把库一起拖坏。
+  另外有体积预算 `STARFIELD_BACKUP_MAX_MB`（默认 4096，`0` = 不设上限）：超过就按最旧的
+  **整组**删（库副本 + manifest + 那次的上传快照），最新一组永远保留。
 - `starfield-maintain.timer`（每周）：`manage.py optimize_database`（WAL checkpoint +
   PRAGMA optimize），不跑 `VACUUM`（它要等量空闲空间并长时间占写锁）。
 
@@ -782,7 +820,8 @@ nginx 那一行会调用 `starfield-nginx-doctor`，两个脚本不需要分别�
 manifest 与上传快照：
 
 - 不含冒号 = 一个目录（`cp -a`，适合挂载的 NFS/USB 盘；测试里验证的就是这条路径）；
-- 含冒号 = `rclone` 远端（`rclone copy --checksum`），没有 rclone 时退回 `rsync -a`；
+- 含冒号 = `rclone` 远端（`rclone copy --checksum`），没有 rclone 时退回 `rsync -a`；两者都没装
+  就直接失败（不会假装复制成功）——单字母加冒号（`C:`）按本机路径处理，那是 Windows 盘符；
 - 经验法则：备份与库同机等于没有副本。脚本只清理本地保留份数，远端保留交给对象存储的
   生命周期规则或 rclone 自己的策略。
 
@@ -847,6 +886,7 @@ starfield-maintain.timer`。
   下生成 0600 文件）、只读目录退回进程内随机值、源码里不再有公开默认常量。
 - `tests/test_deploy_unit.py`：单元、gunicorn 配置、切换/回滚脚本、安装脚本、备份/维护
   timer、Redis 实例与六个 Nginx 片段的静态断言（端口 8091、`gthread`、`MemoryMax=50%`、
+  `MemoryHigh=40%`、`uptime` 探 `/api/readyz`、`/api/files/` 的 `limit_conn 4` 与 `limit_rate 2m`、
   `/tools` 两条 `return 404`、`test -x gunicorn`、`verify` 早于 `migrate`、两个 timer 的
   `Persistent=true`），运维手册必须覆盖的症状清单（含 nginx 补丁一节）、静态站的
   HSTS/CSP/无 `proxy_pass`、journald 的容量与速率上限、安装脚本会装全部片段、TLS 片段、
@@ -873,29 +913,34 @@ starfield-maintain.timer`。
   以及无 Redis 时的进程内退回。
 - `tests/test_startup.py`：`assert_ready()` 对未迁移库/缺后续迁移的库拒绝启动、对已迁移库
   放行；`configure_site()` 读 `STARFIELD_ORIGIN` / `STARFIELD_INSECURE`。
+- `tests/test_capacity.py`：容量的单一来源——`workers/threads` 的默认值与夹取、工作槽默认
+  `max(4, workers×threads)`、重槽默认 2、三个 `STARFIELD_*_LIMIT` 环境变量覆盖生效、非法值
+  回退默认，以及 `gate.HEAVY.limit` 与 `capacity.heavy_slots()` 恒等（进程模型与闸门不会脱节）。
 - `tests/test_cache_limits.py`：用进程内 Redis 替身跑会话/星图缓存的命中、墓碑遮罩、
   代际失效、故障退回，以及限流的允许/拒绝/窗口重置、Redis 不可用时退回 SQLite。
 - `tests/test_redis_lua.py`：**真 Lua** 执行仓库里那两段脚本（`fakeredis` + `lupa`，
   不是 Python 仿写）：限流的放行/拒绝/拒绝前不自增/多桶按序检查/窗口过期/桶名为
-  sha256、闸门的 1 个重槽与 4 个工作槽、租约过期回收、故障降级到进程内槽位并只告警一次、
+  sha256、闸门按 `capacity` 推导出的槽数（默认重槽 2、工作槽 max(4, workers×threads)）、
+  租约过期回收、故障降级到进程内槽位并只告警一次、
   5 秒后自动回到 Redis；缓存命令的 JSON 往返、墓碑 TTL、代际自增、故障当未命中。
 - `tests/test_cache_http.py`：把 `tests/test_accounts.py` 的**全部契约**在
   「Redis 缓存 + Redis 闸门」打开的情况下再跑一遍（真 HTTP），另加：会话命中与
   登出墓碑、星图缓存与保存后 bump（绕过服务直接改库也读不到）、根删除后
   `/api/session` 的 node 变 `null`、注册第 6 次 429 且 `rate_limits` 表仍为空、
-  占满工作槽得到 503 overloaded、占满重槽时写请求 503 busy 而 `/api/health` 与
-  `/api/nodes` 仍 200、Redis 故障时闸门降级与缓存退回但请求照常成功。
+  占满工作槽时 `/api/nodes` 503 overloaded 而 `/api/health` 仍 200（探针不排队）、占满重槽时
+  写请求 503 busy 而 `/api/health` 与 `/api/nodes` 仍 200、Redis 故障时闸门降级与缓存退回但
+  请求照常成功。
 - `tests/test_redis_wire.py`：**走真实 socket 与 RESP 协议**（`fakeredis.TcpFakeServer`
   起一个监听端口，生产代码用自己的 `redis.Redis.from_url()` 连接）：限流脚本经
   `EVAL` 往返后计数、拒绝前不自增、桶 TTL 与窗口一致；重槽跨连接可见、中断的租约
-  过期回收；缓存键经 socket 往返；**两个子进程**各自取重槽并记录“同时持有者”计数
-  （脚本不原子时会出现 2 → 子进程以 1 退出），验证跨进程互斥；连不上端口时闸门降级、
-  缓存当未命中、限流退回 SQLite。
+  过期回收；缓存键经 socket 往返；**比槽位数更多的子进程**（`range(HEAVY_LIMIT + 1)`）各自
+  只取 1 个重槽并记录“同时持有者”计数（脚本不原子时计数会超过上限 → 子进程以 8 退出），
+  这才是跨进程互斥的证明；连不上端口时闸门降级、缓存当未命中、限流退回 SQLite。
 - `tests/test_process_gates.py`：起**两个真实的 `starfield/serve.py` 进程**共用一个
   `fakeredis` TCP 服务器，从测试进程里拿走租约，然后验证：健康检查两边都 200；重槽被占时
-  两边的 `/api/session` 都 503 busy 且 `/api/health` 仍 200；工作槽占满时两边都 503
-  overloaded；注册额度跨两台服务器累计（第 6 次 429）。中间件与请求路径确实查询共享租约，
-  而不只是闸门对象本身。
+  两边的 `/api/session` 都 503 busy 且 `/api/health` 仍 200；工作槽占满时两边的 `/api/nodes`
+  都 503 overloaded 而 `/api/health` 仍 200；注册额度跨两台服务器累计（第 6 次 429）。
+  中间件与请求路径确实查询共享租约，而不只是闸门对象本身。
 - `tests/test_serve_entry.py`：真起 `serve.py --dev --migrate`，并在环境里故意留一个
   生产 `STARFIELD_ORIGIN`，验证命令行参数仍然生效：开发源能注册（201、Cookie 是
   `starfield_session=` 而不是 `__Host-`、不带 `Secure`）、缺 `Origin` 仍是 403
@@ -903,6 +948,10 @@ starfield-maintain.timer`。
 - `tests/test_search_django.py`：公开搜索的六条契约——空/全空格/超长 400、匿名能搜到公开
   星系、公开空间命中而私有空间与「私有链下的公开空间」都不命中、正文命中、`LIKE` 转义、
   非 GET 405。
+- `tests/test_search_fts.py`：`0005` 的索引与回退——两张虚表与 6 个触发器都在；保存星图后
+  摘要进索引、改名后旧条目被替换（不是叠加）；改名/改正文后空间的位置跟着搬；删空间、删根
+  之后命中消失；三字以上的查询真的走 `MATCH`（spy 住只属于 FTS 路径的 `search.phrase`，断言它被调用），
+  两个字仍走 LIKE（同一个 spy 断言没被调用）。没装 trigram 的 SQLite 上整组跳过——CI 的 Ubuntu 有。
 - `tests/test_gallery_django.py`：作品流的七条契约——公开文案上榜且带预览、私有链不上榜、
   `study` 不算作品而 `drawing` 预览为空、`kind` 过滤与非法值 400、`limit` 边界与截断标记、
   最新在前（显式改写 `created_at`）、非 GET 405。
@@ -916,10 +965,13 @@ starfield-maintain.timer`。
 - `tests/test_backup_script.py`：`deploy/backup.sh` 用真实旧库跑一遍——副本可打开且数据完整、
   `0600`、`files/` 快照、按保留份数清理、库不存在时失败而不是写空副本；manifest 记录
   sha256 与上传快照统计且 `--verify` 通过、副本被追加字节后 `--verify` 拒绝、没有 manifest
-  时失败、`STARFIELD_BACKUP_REMOTE` 指向目录时库/manifest/上传快照都到了异地目录。
+  时失败、`STARFIELD_BACKUP_REMOTE` 指向目录时库/manifest/上传快照都到了异地目录且快照没有
+  多套一层目录、剩余空间不足时拒绝写（`STARFIELD_BACKUP_MIN_FREE_MB`）、
+  `STARFIELD_BACKUP_MAX_MB` 让整组旧快照按体积被删到只剩最新一组。
 - `tests/test_uptime_script.py`：起一个真实 HTTP 服务，按 timer 的方式跑
-  `deploy/uptime_check.sh`——健康时退出 0；500、`{"ok": false}`、非 JSON、连不上都非零退出
-  并带上原因；`STARFIELD_UPTIME_HOOK` 会收到 `STARFIELD_UPTIME_MESSAGE`。
+  `deploy/uptime_check.sh`——健康时退出 0；`degraded` 也退出 0 但打印原因；503（带 `down`
+  的 checks）、500、`{"ok": false}`、非 JSON、连不上都非零退出并带上原因；
+  `STARFIELD_UPTIME_HOOK` 会收到 `STARFIELD_UPTIME_MESSAGE`。
 - `tests/test_request_log.py`：访问日志的字段集与 `X-Request-Id` 一致、每个请求 id 不同、
   `/tools?token=` 与 Cookie 不进日志、5xx 走 ERROR、异常照样记录后再抛出、
   `STARFIELD_ACCESS_LOG=0` 时既无日志也无响应头。
@@ -931,7 +983,8 @@ starfield-maintain.timer`。
 CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
 `django` job 安装 `requirements.txt` 后依次运行 `manage.py check`、migration 漂移
 检查、影子套件、并发与降级路径用例、`/tools` 面板用例、结构校验用例、缓存与限流用例、
-真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例，以及搜索、作品流、引用边与示例书房的用例
+真 Lua 脚本用例、「缓存开启下的契约复跑」与真实 socket / 跨进程闸门用例、容量推导用例、
+FTS5 搜索索引与 LIKE 回退用例，以及搜索、作品流、引用边与示例书房的用例
 （`pip install fakeredis lupa`，仅该步骤安装）、
 两个真实 HTTP 服务器共享一套 Redis 租约的用例与 `serve.py --dev` 入口用例、
 部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本与健康探针用例、访问日志用例、
@@ -941,5 +994,6 @@ CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的
 `X-Forwarded-For` 时拿不到 `detail`），
 最后接管既有库：造一个旧实现的库，先 `verify_legacy_schema` 再 `--fake-initial`，
 断言数据保留、`django_migrations` 正好是 `0001_initial` / `0002_space_indexes` /
-`0003_performance_indexes`、`spaces` 上有 `spaces_parent`、`spaces_owner` 与
-`(owner_id, legacy_key)` 唯一索引，以及 7 个热点索引都已建好。
+`0003_performance_indexes` / `0004_edge` / `0005_search_indexes`、`spaces` 上有
+`spaces_parent`、`spaces_owner` 与 `(owner_id, legacy_key)` 唯一索引，7 个热点索引都已建好，
+以及 `node_search` / `space_search` 与 6 个搜索触发器都在（没有 trigram 的 SQLite 上打印版本并跳过）。

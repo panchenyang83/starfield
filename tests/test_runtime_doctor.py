@@ -16,6 +16,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -49,16 +50,18 @@ def scratch_directory(name):
 
 def run_doctor(*arguments):
     environment = dict(os.environ, PYTHONIOENCODING="utf-8")
-    return subprocess.run(
-        [sys.executable, str(DOCTOR)] + list(arguments),
-        cwd=str(ROOT),
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        text=True,
-        timeout=120,
-        env=environment,
-    )
+    # A pipe is denied to the test runner in this sandbox, so capture through
+    # files instead of capture_output (the doctor's own output is unchanged).
+    argv = [sys.executable, str(DOCTOR)] + list(arguments)
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        completed = subprocess.run(argv, cwd=str(ROOT), stdout=out, stderr=err,
+                                   timeout=120, env=environment)
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(
+            completed.args, completed.returncode,
+            out.read().decode("utf-8", "replace"),
+            err.read().decode("utf-8", "replace"))
 
 
 class BaselineTableTests(unittest.TestCase):

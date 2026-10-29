@@ -122,7 +122,10 @@ class DeployUnitTests(unittest.TestCase):
                         "Restart=on-failure", "StartLimitBurst=3",
                         "EnvironmentFile=-/etc/starfield/starfield.env",
                         # The host size is not fixed yet.
-                        "MemoryMax=50%"]:
+                        "MemoryMax=50%",
+                        # Soft ceiling first: reclaim instead of the OOM killer
+                        # picking the master that owns the listening socket.
+                        "MemoryHigh=40%"]:
             self.assertIn(setting, body, setting)
 
     def test_unit_starts_after_its_redis_instance(self):
@@ -203,7 +206,9 @@ class DeployUnitTests(unittest.TestCase):
     def test_the_health_probe_runs_every_minute_against_the_api(self):
         service = text(UPTIME_SERVICE)
         self.assertIn("ExecStart=/opt/starfield/current/deploy/uptime_check.sh", service)
-        self.assertIn("Environment=STARFIELD_HEALTH_URL=http://127.0.0.1:8091/api/health",
+        # Readiness, not liveness: a process that answers but cannot take the
+        # write lock or is out of disk is still an outage for a reader.
+        self.assertIn("Environment=STARFIELD_HEALTH_URL=http://127.0.0.1:8091/api/readyz",
                       service)
         self.assertIn("User=starfield", service)
         # The probe only needs loopback; nothing else may be reachable.
@@ -215,11 +220,17 @@ class DeployUnitTests(unittest.TestCase):
         self.assertIn("WantedBy=timers.target", timer)
         # The failure hook is optional and documented, not hard-coded.
         self.assertIn("STARFIELD_UPTIME_HOOK", text(UPTIME_SCRIPT))
+        self.assertIn("/api/readyz", text(UPTIME_SCRIPT))
+        # A degraded answer is reported but is not an outage.
+        self.assertIn("degraded", text(UPTIME_SCRIPT))
 
     def test_the_backup_script_can_verify_and_copy_off_host(self):
         body = text(BACKUP_SCRIPT)
         self.assertIn("--verify", body)
         self.assertIn("STARFIELD_BACKUP_REMOTE", body)
+        # Space and size guard rails, not only the retention count.
+        self.assertIn("STARFIELD_BACKUP_MIN_FREE_MB", body)
+        self.assertIn("STARFIELD_BACKUP_MAX_MB", body)
         self.assertIn("rclone copy", body)
         self.assertIn("rsync -a", body)
         self.assertIn("database_sha256", body)
@@ -271,9 +282,11 @@ class DeployUnitTests(unittest.TestCase):
         self.assertIn("limit_req zone=starfield_expensive burst=10 nodelay", api)
         self.assertIn("location ^~ /api/auth/ {", api)
         self.assertIn("limit_req zone=starfield_auth burst=10 nodelay", api)
-        # A single download must not eat the whole uplink.
+        # A single client must not eat the whole uplink: 8m times the general
+        # 20 connections was ~160MB/s from one address.
         self.assertIn("location ^~ /api/files/ {", api)
-        self.assertIn("limit_rate 8m", api)
+        self.assertIn("limit_rate 2m", api)
+        self.assertIn("limit_conn starfield_conn 4", api)
         self.assertIn('add_header Referrer-Policy "no-referrer" always', api)
         self.assertIn('add_header X-Frame-Options "DENY" always', api)
 
@@ -679,11 +692,18 @@ class DeployUnitTests(unittest.TestCase):
         for script in (INSTALL, INSTALL_LEGACY, SWITCH, BACKUP_SCRIPT, UPTIME_SCRIPT,
                        ROLLBACK, NGINX_DOCTOR):
             with self.subTest(script=script.name):
-                result = subprocess.run(["bash", "-n", str(script)],
-                                        stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.PIPE, timeout=60)
-                self.assertEqual(result.returncode, 0,
-                                 result.stderr.decode("utf-8", "replace"))
+                # A pipe is blocked in this sandbox, so collect the message in
+                # a temporary file instead of stderr=PIPE.
+                with tempfile.TemporaryFile() as errors:
+                    try:
+                        result = subprocess.run(["bash", "-n", str(script)],
+                                                stdout=subprocess.DEVNULL,
+                                                stderr=errors, timeout=60)
+                    except (PermissionError, OSError) as error:
+                        self.skipTest("cannot spawn bash here: %s" % (error,))
+                    errors.seek(0)
+                    message = errors.read().decode("utf-8", "replace")
+                self.assertEqual(result.returncode, 0, message)
 
 
 if __name__ == "__main__":

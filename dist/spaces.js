@@ -15,12 +15,24 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
       if(space)return {space};
       if(path.startsWith('/spaces/d-'))throw new Error('这个示例空间不存在，请返回星海重新选择。');
     }
-    let result;
-    for(let i=0;i<3;i++){
-      try{result=await account.request(path,options);return result;}
+    // 只重试幂等方法：GET/HEAD 最安全，PUT 的分片上传靠 X-Upload-Offset
+    // 对账（重发同一片是幂等的），DELETE 重复删除只会拿到 404。POST 会创建
+    // 对象（注册、建空间、建子空间），重发可能在服务端落两份，交给人重试。
+    const RETRYABLE=/^(GET|HEAD|PUT|DELETE)$/;
+    const method=(options.method||'GET').toUpperCase();
+    const limit=RETRYABLE.test(method)?2:1;
+    for(let i=0;i<limit;i++){
+      try{return await account.request(path,options);}
       // 503 是后端过载、429 是边缘限流（nginx 或应用配额），两者都值得退避重试；
       // 服务端给了 Retry-After 就照它等，但最多 5 秒，别让界面卡住。
-      catch(error){if((error.status!==503&&error.status!==429)||i===2)throw error;const hint=Number(error.retryAfter)>0?Math.min(Number(error.retryAfter),5)*1000:0;await wait(hint||600*(i+1));}
+      // 抖动是必须的：整批客户端同时收到 429 时，固定等待会让下一波请求
+      // 再次同时到达；最多两次，因为过载时重试本身也是负载。
+      catch(error){
+        if((error.status!==503&&error.status!==429)||i===limit-1)throw error;
+        const hint=Number(error.retryAfter)>0?Math.min(Number(error.retryAfter),5)*1000:0;
+        const backoff=hint||600*(i+1);
+        await wait(backoff+Math.floor(Math.random()*backoff/2));
+      }
     }
   }
   const canLeave=()=>!busy&&(!dirty||confirm('还有未保存的内容，确定离开吗？建议先保存或导出。'));
