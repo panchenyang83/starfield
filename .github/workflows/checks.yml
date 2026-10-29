@@ -213,6 +213,6 @@ jobs:
           # next to the virtual table; they are an implementation detail, not schema.
           shadow = {name for name in tables
                     if name.startswith(("node_search_", "space_search_"))}
-          assert tables - {"sqlite_sequence"} - shadow == expected, tables
+          assert tables - {"sqlite_sequence"} - shadow - fts == expected, tables
           print("adopted", tables)
           PY
