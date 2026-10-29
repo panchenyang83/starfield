@@ -209,6 +209,10 @@ jobs:
           tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
           expected = {"users", "sessions", "nodes", "deleted_nodes", "rate_limits", "spaces",
                       "space_files", "space_uploads", "file_gc", "edges", "django_migrations"}
-          assert tables - {"sqlite_sequence"} == expected, tables
+          # FTS5 keeps its own shadow tables (<index>_data/_idx/_content/_docsize/_config)
+          # next to the virtual table; they are an implementation detail, not schema.
+          shadow = {name for name in tables
+                    if name.startswith(("node_search_", "space_search_"))}
+          assert tables - {"sqlite_sequence"} - shadow == expected, tables
           print("adopted", tables)
           PY
