@@ -54,7 +54,11 @@ class VerifySchemaTests(unittest.TestCase):
             db.close()
 
     def test_a_fresh_legacy_database_is_accepted(self):
-        call_command("verify_legacy_schema", stdout=io.StringIO())
+        out = io.StringIO()
+        call_command("verify_legacy_schema", stdout=out)
+        # The edges table arrives with 0004, so its absence is a warning, not drift.
+        self.assertIn("edges", out.getvalue())
+        self.assertIn("migrate", out.getvalue())
 
     def test_a_dropped_index_is_reported(self):
         self.execute("DROP INDEX sessions_user")

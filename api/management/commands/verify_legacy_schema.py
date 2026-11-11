@@ -36,6 +36,10 @@ def indexes(cursor, table):
 # Django port has to have them; everything else in Meta.indexes is a later
 # performance index that migrations 0002/0003 add after adoption, so a missing
 # one is only a warning here.
+# Tables that did not exist in the legacy DDL: the migrations create them when
+# the database is adopted, so a missing one is not drift.
+LATER_TABLES = {"edges"}
+
 LEGACY_INDEXES = {
     ("sessions", False, ("user_id",)),
     ("spaces", False, ("parent_id",)),
@@ -62,7 +66,10 @@ def inspect(cursor):
     for model in apps.get_models():
         table = model._meta.db_table
         if table not in tables:
-            problems.append("缺少表 " + table)
+            if table in LATER_TABLES:
+                warnings.append("表 " + table + " 尚不存在，migrate 时会创建")
+            else:
+                problems.append("缺少表 " + table)
             continue
         actual = columns(cursor, table)
         expected = {field.column: (field.db_type(connection) or "").lower()

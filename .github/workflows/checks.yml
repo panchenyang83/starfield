@@ -54,6 +54,8 @@ jobs:
         run: python -m unittest tests.test_search_django -v
       - name: Recent public works
         run: python -m unittest tests.test_gallery_django -v
+      - name: Explicit references between spaces
+        run: python -m unittest tests.test_edges_django -v
       - name: Deployment unit
         run: python -m unittest tests.test_deploy_unit -v
       - name: Shared request gates
@@ -124,7 +126,7 @@ jobs:
           # fake-initial never executes the AddIndex/AddConstraint inside 0001.
           assert sorted(db.execute("SELECT app, name FROM django_migrations").fetchall()) == [
               ("api", "0001_initial"), ("api", "0002_space_indexes"),
-              ("api", "0003_performance_indexes")]
+              ("api", "0003_performance_indexes"), ("api", "0004_edge")]
           indexes = {}
           for _seq, name, unique, _origin, _partial in db.execute('PRAGMA index_list("spaces")'):
               columns = tuple(row[2] for row in db.execute('PRAGMA index_info("%s")' % name))
@@ -139,9 +141,14 @@ jobs:
                        "space_files_owner", "space_uploads_owner", "space_uploads_space",
                        "space_uploads_created"):
               assert name in hot, (name, hot)
+          # 0004 creates a table the legacy DDL never had, so it runs for real.
+          assert db.execute("SELECT count(*) FROM edges").fetchone() == (0,), "edges table"
+          edge_indexes = {row[0] for row in db.execute(
+              "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='edges'")}
+          assert {"edges_source", "edges_target"} <= edge_indexes, edge_indexes
           tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
           expected = {"users", "sessions", "nodes", "deleted_nodes", "rate_limits", "spaces",
-                      "space_files", "space_uploads", "file_gc", "django_migrations"}
+                      "space_files", "space_uploads", "file_gc", "edges", "django_migrations"}
           assert tables - {"sqlite_sequence"} == expected, tables
           print("adopted", tables)
           PY
