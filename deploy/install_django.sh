@@ -126,6 +126,8 @@ if [ "$WITH_REDIS" = 1 ]; then systemctl enable --now redis-starfield.service; f
 # --- Nginx snippets ----------------------------------------------------
 install -d -m 0755 /etc/nginx/snippets
 install -m 0644 "$ROOT/deploy/nginx-http.conf" /etc/nginx/snippets/starfield-limits.conf
+install -m 0644 "$ROOT/deploy/nginx-proxy.conf" /etc/nginx/snippets/starfield-proxy.conf
+install -m 0644 "$ROOT/deploy/nginx-api-upstream.conf" /etc/nginx/snippets/starfield-api-upstream.conf
 install -m 0644 "$ROOT/deploy/nginx-api.conf" /etc/nginx/snippets/starfield-api.conf
 install -m 0644 "$ROOT/deploy/nginx-static.conf" /etc/nginx/snippets/starfield-static.conf
 # Optional TLS hardening (session tickets off); include it inside the HTTPS
@@ -153,6 +155,7 @@ installed.  Remaining manual steps:
 1. /etc/nginx/nginx.conf: inside http{} add
        include /etc/nginx/snippets/starfield-limits.conf;
    and inside the star.wmmath.xin server{} add
+       include /etc/nginx/snippets/starfield-proxy.conf;   # 429 + body limits
        include /etc/nginx/snippets/starfield-api.conf;
        include /etc/nginx/snippets/starfield-static.conf;   # the static frontend
        include /etc/nginx/snippets/starfield-tls.conf;      # optional TLS hardening

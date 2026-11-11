@@ -18,7 +18,9 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     let result;
     for(let i=0;i<3;i++){
       try{result=await account.request(path,options);return result;}
-      catch(error){if(error.status!==503||i===2)throw error;await wait(600*(i+1));}
+      // 503 是后端过载、429 是边缘限流（nginx 或应用配额），两者都值得退避重试；
+      // 服务端给了 Retry-After 就照它等，但最多 5 秒，别让界面卡住。
+      catch(error){if((error.status!==503&&error.status!==429)||i===2)throw error;const hint=Number(error.retryAfter)>0?Math.min(Number(error.retryAfter),5)*1000:0;await wait(hint||600*(i+1));}
     }
   }
   const canLeave=()=>!busy&&(!dirty||confirm('还有未保存的内容，确定离开吗？建议先保存或导出。'));

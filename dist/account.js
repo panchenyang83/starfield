@@ -1,5 +1,5 @@
 export class AccountError extends Error {
-  constructor(message, status=0, code='unavailable') { super(message); this.name='AccountError'; this.status=status; this.code=code; }
+  constructor(message, status=0, code='unavailable', retryAfter=0) { super(message); this.name='AccountError'; this.status=status; this.code=code; this.retryAfter=retryAfter; }
 }
 
 export function validateCredentials(username, password, confirmation) {
@@ -37,7 +37,7 @@ export class AccountClient {
       let result;
       try { result=await response.json(); }
       catch { throw new AccountError('账号服务暂时不可用，请稍后重试。',response.status); }
-      if (!response.ok) throw new AccountError(result?.error || '操作未成功，请稍后重试。',response.status,result?.code);
+      if (!response.ok) throw new AccountError(result?.error || '操作未成功，请稍后重试。',response.status,result?.code,Number(response.headers?.get?.('Retry-After'))||0);
       return result;
     } finally { clearTimeout(timeout); }
   }
