@@ -49,6 +49,22 @@ export function worksSummary({ count = 0, kindLabel = '' } = {}) {
   return kindLabel ? `${base} · 只看${kindLabel}` : base;
 }
 
+// The works feed can be narrowed to one kind; '' means everything.
+export const WORK_KINDS = [
+  { kind: '', label: '全部' },
+  { kind: 'book', label: '笔记' },
+  { kind: 'writing', label: '文案' },
+  { kind: 'drawing', label: '画稿' },
+  { kind: 'html', label: '互动页面' },
+];
+export function normalizeWorkKind(value) {
+  return WORK_KINDS.some(item => item.kind === value) ? value : '';
+}
+export function workKindLabel(kind) {
+  const hit = WORK_KINDS.find(item => item.kind === kind);
+  return hit ? hit.label : '全部';
+}
+
 // One work card: what it is, whose it is, how it starts.
 export function workCardLabel(space = {}) {
   const parts = [String(space.kindLabel ?? '空间'), String(space.title ?? '')];

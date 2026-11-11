@@ -4,7 +4,7 @@ import { AccountClient, mergeNodes, legacyImportCandidate, validateCredentials }
 import { createSpaceUI } from './spaces.js';
 import { createDemoSpaces } from './demo-spaces.js';
 import { createPanelControls } from './panels.js';
-import { VIEW_KEY, DRAFT_KEY, normalizeView, preferredView, viewControls, scopeSummary, cardLabel, mySeat, draftPayload, draftIsEmpty, readDraft, draftNotice } from './view-state.js';
+import { VIEW_KEY, DRAFT_KEY, normalizeView, preferredView, viewControls, scopeSummary, cardLabel, mySeat, draftPayload, draftIsEmpty, readDraft, draftNotice, WORK_KINDS, normalizeWorkKind, workKindLabel } from './view-state.js';
 
 const $ = id => document.getElementById(id);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -21,7 +21,7 @@ let accountReady=false, accountBusy=false, authMode='login', afterAuthAction=nul
 let editorRevision=null, editorOwner=null, saving=false, conflict=false, fileReading=false, editorGeneration=0, accountProblem='';
 let viewMode='map', lastFiltered=[], editorDirty=false, draftTimer;
 let listScope='all', viewExplicit=false, searchToken=0, searchTimer, searchSpacesBox=null;
-let works=null, worksLoading=false, worksToken=0;
+let works=null, worksLoading=false, worksToken=0, worksKind='';
 const text = (tag, content, className) => { const el = document.createElement(tag); el.textContent = content; if (className) el.className = className; return el; };
 const button = (content, className, action) => { const el = text('button', content, className); el.type = 'button'; el.addEventListener('click', action); return el; };
 const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -174,7 +174,23 @@ function setScope(scope) {
     $(name).setAttribute('aria-pressed', String(on));
   }
   if (listScope === 'mine' && !account.user) notify('登录后可以在这里整理自己的星系。');
+  $('workKinds').hidden = listScope !== 'works';
   renderList(lastFiltered);
+}
+
+// The works scope can be narrowed to one kind; the server does the filtering,
+// the chips only remember the choice.
+function setWorksKind(kind) {
+  const next = normalizeWorkKind(kind);
+  if (next === worksKind) return;
+  worksKind = next;
+  works = null;
+  for (const chip of document.querySelectorAll('#workKinds .work-kind')) {
+    const on = normalizeWorkKind(chip.dataset.kind) === worksKind;
+    chip.classList.toggle('active', on);
+    chip.setAttribute('aria-pressed', String(on));
+  }
+  if (listScope === 'works') { paintWorks(); loadWorks(); }
 }
 
 // One work card: a button, so it is reachable by keyboard like the galaxy cards.
@@ -196,9 +212,14 @@ function paintWorks(error) {
   const box = $('fallbackNodes'); box.replaceChildren();
   if (error) { box.append(text('p', error, 'star-list-empty')); return; }
   if (!works) { box.append(text('p', '正在读取最近作品…', 'star-list-empty')); return; }
-  if (!works.length) { box.append(text('p', '还没有公开的作品。打开一本书房，写下第一段。', 'star-list-empty')); return; }
+  if (!works.length) {
+    const label = workKindLabel(worksKind);
+    box.append(text('p', worksKind ? `还没有公开的${label}。换个类型看看，或者自己写一个。` : '还没有公开的作品。打开一本书房，写下第一段。', 'star-list-empty'));
+    $('listSummary').textContent = worksSummary({ count: 0, kindLabel: worksKind ? label : '' });
+    return;
+  }
   works.forEach(space => { const row = text('div', '', 'star-card-row'); row.setAttribute('role', 'listitem'); row.append(makeWorkCard(space)); box.append(row); });
-  $('listSummary').textContent = worksSummary({ count: works.length });
+  $('listSummary').textContent = worksSummary({ count: works.length, kindLabel: worksKind ? workKindLabel(worksKind) : '' });
 }
 
 async function loadWorks() {
@@ -206,7 +227,8 @@ async function loadWorks() {
   worksLoading = true;
   const token = ++worksToken;
   try {
-    const response = await fetch('/api/gallery?limit=20', { headers: { Accept: 'application/json' } });
+    const query = worksKind ? `&kind=${encodeURIComponent(worksKind)}` : '';
+    const response = await fetch(`/api/gallery?limit=20${query}`, { headers: { Accept: 'application/json' } });
     if (!response.ok) throw new Error('作品暂时读取不到。');
     const body = await response.json();
     if (token !== worksToken) return;
@@ -225,7 +247,7 @@ function renderList(list) {
   const visible = listScope === 'mine' ? list.filter(isOwn) : list;
   $('listTitle').textContent = listScope === 'mine' ? '我的星系' : listScope === 'works' ? '最近作品' : item ? `${item.name}星团` : '全部星海';
   $('listSummary').textContent = listScope === 'works'
-    ? (works ? worksSummary({ count: works.length }) : '正在读取最近作品…')
+    ? (works ? worksSummary({ count: works.length, kindLabel: worksKind ? workKindLabel(worksKind) : '' }) : '正在读取最近作品…')
     : universe
       ? scopeSummary({scope:listScope, count:visible.length, clusterName:item ? item.name : '', query:$('search').value.trim()})
       : `${visible.length} 个星系 · 此设备暂时无法显示三维星图，已停在列表视图`;
@@ -554,6 +576,9 @@ $('viewToggle').addEventListener('click',()=>{if(!universe){notify('此设备暂
 $('mySeatOpen').addEventListener('click', () => { if (personal) selectNode(personal, false); });
 $('mySeatEdit').addEventListener('click', () => openEditor('edit'));
 $('listBackToMap').addEventListener('click',()=>{if(!universe){notify('此设备暂时无法显示三维星图，可以先在列表里浏览。');return;}viewExplicit=true;setView('map',{focus:true});});
+for (const chip of document.querySelectorAll('#workKinds .work-kind')) {
+  chip.addEventListener('click',()=>{setWorksKind(chip.dataset.kind||'');chip.focus();});
+}
 $('scopeAll').addEventListener('click',()=>setScope('all'));
 $('scopeMine').addEventListener('click',()=>setScope('mine'));
 document.querySelector('.skip-link').addEventListener('click',e=>{e.preventDefault();viewExplicit=true;setView('list',{focus:true});});
