@@ -47,6 +47,10 @@ class _Health(http.server.BaseHTTPRequestHandler):
             "/wrong": (200, b'{"ok":false}'),
             "/broken": (500, b'{"error":"boom"}'),
             "/text": (200, b"not json"),
+            "/degraded": (200, b'{"ok":true,"status":"degraded",'
+                               b'"checks":{"database":"ok","redis":"error"}}'),
+            "/down": (503, b'{"ok":false,"status":"down",'
+                           b'"checks":{"database":"stale","redis":"off"}}'),
         }
         status, body = routes.get(self.path, (404, b"{}"))
         self.send_response(status)
@@ -102,6 +106,20 @@ class UptimeScriptTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not JSON", output)
 
+    def test_a_degraded_api_exits_zero_and_names_the_check(self):
+        # Readiness can be non-fatal: the site still serves, one optional
+        # dependency is down.  The probe must stay quiet (no alert) but record it.
+        result, output = self.probe("/degraded")
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("degraded", output)
+        self.assertIn("redis", output)
+
+    def test_a_503_reports_the_failing_checks(self):
+        result, output = self.probe("/down")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("status 503", output)
+        self.assertIn("database", output)
+
     def test_an_unreachable_api_fails(self):
         # Nothing listens on port 9 (discard); the probe must say so, not hang.
         self.env["STARFIELD_HEALTH_URL"] = "http://127.0.0.1:9/api/health"
@@ -111,7 +129,8 @@ class UptimeScriptTests(unittest.TestCase):
 
     def test_the_optional_hook_receives_the_reason(self):
         hook_file = self.dir / "hook.txt"
-        hook = 'echo "$STARFIELD_UPTIME_MESSAGE" >> %s' % hook_file
+        # sh needs a POSIX path: a literal C:\... loses its backslashes.
+        hook = 'echo "$STARFIELD_UPTIME_MESSAGE" >> "%s"' % hook_file.as_posix()
         result, output = self.probe("/broken", STARFIELD_UPTIME_HOOK=hook)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("status 500", hook_file.read_text(encoding="utf-8"))

@@ -164,9 +164,9 @@ class ProcessGateCase(unittest.TestCase):
             self.assertIn(b'"ok":true', body)
             self.assertEqual(headers.get("Cache-Control"), "no-store")
 
-    def test_the_heavy_slot_is_shared_across_servers(self):
-        handle = gate.HEAVY.acquire(timeout=0)
-        self.assertIsNotNone(handle)
+    def test_the_heavy_slots_are_shared_across_servers(self):
+        handles = [gate.HEAVY.acquire(timeout=0) for _ in range(gate.HEAVY_LIMIT)]
+        self.assertTrue(all(handles))
         try:
             for port in self.ports:
                 # GET /api/session is one of the heavy paths, like the old server.
@@ -181,7 +181,8 @@ class ProcessGateCase(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertIn(b'"ok":true', body)
         finally:
-            gate.HEAVY.release(handle)
+            for handle in handles:
+                gate.HEAVY.release(handle)
         for port in self.ports:
             status, _, _ = get(port, "/api/session", timeout=15.0)
             self.assertEqual(status, 200)
@@ -192,15 +193,18 @@ class ProcessGateCase(unittest.TestCase):
         try:
             self.assertIsNone(gate.WORKER.acquire(timeout=0))
             for port in self.ports:
-                status, headers, body = get(port, "/api/health")
+                status, headers, body = get(port, "/api/nodes")
                 self.assertEqual(status, 503)
                 self.assertEqual(headers.get("Retry-After"), "3")
                 self.assertIn('"code":"overloaded"'.encode(), body)
+                # The probe stays exempt on every server, so the timer is not
+                # alarmed by a pool that is merely full.
+                self.assertEqual(get(port, "/api/health")[0], 200)
         finally:
             for handle in handles:
                 gate.WORKER.release(handle)
         for port in self.ports:
-            self.assertEqual(get(port, "/api/health")[0], 200)
+            self.assertEqual(get(port, "/api/nodes")[0], 200)
 
     def test_the_limiter_is_shared_across_servers(self):
         # Five registrations are allowed per address; the sixth is refused, and

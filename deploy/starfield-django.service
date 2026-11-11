@@ -41,7 +41,11 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/starfield
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-# The host size is not fixed yet: half of physical RAM, whatever the box has.
+# The host size is not fixed yet: percentages, whatever the box has.
+# MemoryHigh is the soft ceiling: the kernel throttles and reclaims instead of
+# letting the OOM killer pick a victim, which on a gunicorn master can be the
+# process that holds the listening socket. MemoryMax stays as the hard stop.
+MemoryHigh=40%
 MemoryMax=50%
 TasksMax=64
 LimitNOFILE=1024

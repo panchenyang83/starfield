@@ -39,16 +39,26 @@ test('a rejection without a parseable body still survives an empty Retry-After',
   });
 });
 
-test('the space API retries both 503 and 429 but gives up after three attempts', async () => {
+test('the space API retries both 503 and 429 exactly once', async () => {
   const source=await spacesSource();
   assert.match(source,/error\.status!==503&&error\.status!==429/);
-  assert.match(source,/for\(let i=0;i<3;i\+\+\)/);
+  assert.match(source,/const limit=RETRYABLE\.test\(method\)\?2:1/);
+});
+
+test('only idempotent methods are retried', async () => {
+  const source=await spacesSource();
+  assert.match(source,/const RETRYABLE=\/\^\(GET\|HEAD\|PUT\|DELETE\)\$\//);
 });
 
 test('the space API honours Retry-After yet never waits more than five seconds', async () => {
   const source=await spacesSource();
   assert.match(source,/Math\.min\(Number\(error\.retryAfter\),5\)\*1000/);
-  assert.match(source,/await wait\(hint\|\|600\*\(i\+1\)\)/);
+  assert.match(source,/const backoff=hint\|\|600\*\(i\+1\)/);
+});
+
+test('the retry wait is jittered so a burst does not resynchronise', async () => {
+  const source=await spacesSource();
+  assert.match(source,/Math\.floor\(Math\.random\(\)\*backoff\/2\)/);
 });
 
 test('only overload style statuses are retried, not authorization or conflict failures', async () => {

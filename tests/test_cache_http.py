@@ -203,23 +203,25 @@ class CacheHTTPTests(test_accounts.AccountHTTPTests):
         handles = [gate.WORKER.acquire() for _ in range(gate.WORKER_LIMIT)]
         self.assertTrue(all(handles))
         try:
-            status, headers, body = self.request("GET", "/api/health")
+            status, headers, body = self.request("GET", "/api/nodes")
             self.assertEqual(status, 503, body)
             self.assertEqual(body, {"error": "服务繁忙，请稍后再试。", "code": "overloaded"})
             self.assertEqual(headers["Retry-After"], "3")
             self.assertEqual(headers["Cache-Control"], "no-store")
+            # Probes are exempt, otherwise a saturated pool looks down.
+            self.assertEqual(self.request("GET", "/api/health")[0], 200)
         finally:
             for handle in handles:
                 gate.WORKER.release(handle)
-        self.assertEqual(self.request("GET", "/api/health")[0], 200)
+        self.assertEqual(self.request("GET", "/api/nodes")[0], 200)
 
     def test_the_heavy_gate_answers_busy_and_leaves_cheap_reads_alone(self):
         self.register()
         original = views.HEAVY_TIMEOUT
         views.HEAVY_TIMEOUT = 0
         self.addCleanup(setattr, views, "HEAVY_TIMEOUT", original)
-        handle = gate.HEAVY.acquire()
-        self.assertIsNotNone(handle)
+        handles = [gate.HEAVY.acquire() for _ in range(gate.HEAVY_LIMIT)]
+        self.assertTrue(all(handles))
         try:
             status, headers, body = self.save()
             self.assertEqual(status, 503, body)
@@ -229,7 +231,8 @@ class CacheHTTPTests(test_accounts.AccountHTTPTests):
             self.assertEqual(self.request("GET", "/api/health")[0], 200)
             self.assertEqual(self.request("GET", "/api/nodes")[0], 200)
         finally:
-            gate.HEAVY.release(handle)
+            for handle in handles:
+                gate.HEAVY.release(handle)
         self.assertEqual(self.save()[0], 200)
 
     def test_the_auth_gate_answers_busy_before_hashing(self):

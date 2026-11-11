@@ -120,6 +120,37 @@ class BackupScriptTests(unittest.TestCase):
             "starfield-20200103T000000Z.sqlite3",
         })
 
+    def test_a_destination_without_space_fails_before_writing(self):
+        # A full disk must not be discovered halfway through a snapshot.
+        self.env["STARFIELD_BACKUP_MIN_FREE_MB"] = str(1024 * 1024)  # one TiB
+        result, output = run_script(["sh", str(SCRIPT)], env=self.env,
+                                    cwd=str(ROOT))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("free at", output)
+        self.assertEqual(self.copies(), [])
+
+    def test_a_size_budget_removes_the_oldest_snapshot(self):
+        # Retention by count alone lets seven copies of a growing database fill
+        # the disk.  The budget keeps the total under a ceiling as well.
+        self.dest.mkdir(parents=True)
+        # One MiB each: with a one MiB budget even a single old copy plus the
+        # new snapshot is over the ceiling, so the budget alone must prune.
+        for day in (1, 2):
+            old = self.dest / ("starfield-2020010%dT000000Z.sqlite3" % day)
+            old.write_bytes(b"x" * (1024 * 1024))
+            stamp = 1577836800 + day * 86400
+            os.utime(old, (stamp, stamp))
+        # Keep both old copies for the count pass so only the budget can remove
+        # them; one 700 KiB copy would already fit under 1 MiB.
+        self.env["STARFIELD_BACKUP_KEEP"] = "3"
+        self.env["STARFIELD_BACKUP_MAX_MB"] = "1"
+        output = self.backup()
+        self.assertIn("pruned snapshot", output)
+        copies = self.copies()
+        self.assertEqual(len(copies), 1, [path.name for path in copies])
+        self.assertNotIn("20200101", copies[0].name)
+        self.assertNotIn("20200102", copies[0].name)
+
     def test_a_missing_database_fails_instead_of_writing_an_empty_copy(self):
         self.env["STARFIELD_DATABASE"] = str(self.dir / "absent.sqlite3")
         result, output = run_script(["sh", str(SCRIPT)], env=self.env,

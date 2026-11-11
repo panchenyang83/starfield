@@ -122,18 +122,19 @@ class GateScriptTests(RedisCase):
         backend.client = self.redis
         return backend
 
-    def test_the_heavy_slot_is_exclusive(self):
-        first = gate.HEAVY.acquire()
-        self.assertIsNotNone(first)
-        self.assertEqual(first[0], "redis")
+    def test_the_heavy_gate_holds_its_limit(self):
+        held = [gate.HEAVY.acquire() for _ in range(gate.HEAVY_LIMIT)]
+        self.assertTrue(all(held))
+        self.assertTrue(all(handle[0] == "redis" for handle in held))
         self.assertIsNone(gate.HEAVY.acquire())
-        self.assertEqual(self.redis.zcard("starfield:gate:heavy"), 1)
-        gate.HEAVY.release(first)
-        second = gate.HEAVY.acquire()
-        self.assertIsNotNone(second)
-        gate.HEAVY.release(second)
+        self.assertEqual(self.redis.zcard("starfield:gate:heavy"), gate.HEAVY_LIMIT)
+        gate.HEAVY.release(held[0])
+        replacement = gate.HEAVY.acquire()
+        self.assertIsNotNone(replacement)
+        for handle in held[1:] + [replacement]:
+            gate.HEAVY.release(handle)
 
-    def test_the_worker_gate_holds_exactly_four_slots(self):
+    def test_the_worker_gate_holds_every_slot_the_process_model_allows(self):
         handles = [gate.WORKER.acquire() for _ in range(gate.WORKER_LIMIT)]
         self.assertTrue(all(handles))
         self.assertIsNone(gate.WORKER.acquire())
@@ -166,12 +167,13 @@ class GateScriptTests(RedisCase):
         gate.configure(Down())
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            handle = gate.HEAVY.acquire()
+            held = [gate.HEAVY.acquire() for _ in range(gate.HEAVY_LIMIT)]
             blocked = gate.HEAVY.acquire()
-        self.assertIsNotNone(handle)
-        self.assertEqual(handle[0], "local")
-        self.assertIsNone(blocked)  # the per-process slot is still exclusive
-        gate.HEAVY.release(handle)
+        self.assertTrue(all(held))
+        self.assertTrue(all(handle[0] == "local" for handle in held))
+        self.assertIsNone(blocked)  # the per-process limit still holds
+        for handle in held:
+            gate.HEAVY.release(handle)
         # One warning per outage, not one per request.
         self.assertEqual(stderr.getvalue().count("gate heavy unavailable"), 1)
 

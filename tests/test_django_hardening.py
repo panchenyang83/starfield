@@ -96,15 +96,16 @@ class HardeningHTTPTests(test_accounts.AccountHTTPTests):
         from starfield import gate
 
         self.assertFalse(gate.redis_configured())
-        slot = gate.HEAVY.acquire()
-        self.assertIsNotNone(slot)
+        slots = [gate.HEAVY.acquire() for _ in range(gate.HEAVY_LIMIT)]
+        self.assertTrue(all(slots))
         saved = api_views.HEAVY_TIMEOUT
         api_views.HEAVY_TIMEOUT = 0.05
         try:
             status, headers, body = self.save(revision=None)
         finally:
             api_views.HEAVY_TIMEOUT = saved
-            gate.HEAVY.release(slot)
+            for slot in slots:
+                gate.HEAVY.release(slot)
         self.assertEqual(status, 503)
         self.assertEqual(body["code"], "busy")
         self.assertEqual(body["error"], "服务正在处理较大的星系，请稍后重试。")
@@ -231,32 +232,40 @@ class WorkerGateMiddlewareTests(unittest.TestCase):
         response = self.call(self.factory.get("/api/health"))
         self.assertEqual(response.status_code, 200)
 
-    def test_a_fifth_concurrent_request_is_refused_with_overloaded(self):
+    def test_one_request_over_the_limit_is_refused_with_overloaded(self):
+        import django.http
         from api.middleware import GateMiddleware
 
+        def answer(_request):
+            return django.http.JsonResponse({"ok": True})
+
         self.gate.configure(self.backend())
-        held = [self.gate.WORKER.acquire() for _ in range(4)]
+        held = [self.gate.WORKER.acquire() for _ in range(self.gate.WORKER_LIMIT)]
         self.assertTrue(all(held))
         try:
-            response = GateMiddleware(lambda _request: None)(self.factory.get("/api/health"))
+            response = GateMiddleware(lambda _request: None)(
+                self.factory.get("/api/nodes"))
+            # A probe is exempt: a saturated pool must still answer the timer.
+            probe = GateMiddleware(answer)(self.factory.get("/api/health"))
         finally:
             for handle in held:
                 self.gate.WORKER.release(handle)
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response["Retry-After"], "3")
         self.assertEqual(json.loads(response.content)["code"], "overloaded")
+        self.assertEqual(probe.status_code, 200)
 
     def test_a_released_slot_is_reusable(self):
         import django.http
         from api.middleware import GateMiddleware
 
         self.gate.configure(self.backend())
-        held = [self.gate.WORKER.acquire() for _ in range(4)]
+        held = [self.gate.WORKER.acquire() for _ in range(self.gate.WORKER_LIMIT)]
         self.gate.WORKER.release(held.pop())
         try:
             response = GateMiddleware(
                 lambda _request: django.http.JsonResponse({"ok": True})
-            )(self.factory.get("/api/health"))
+            )(self.factory.get("/api/nodes"))
         finally:
             for handle in held:
                 self.gate.WORKER.release(handle)

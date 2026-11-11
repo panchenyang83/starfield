@@ -21,12 +21,15 @@ import threading
 import time
 import uuid
 
-HEAVY_LIMIT = 1
-WORKER_LIMIT = 4
+from . import capacity
+
+# Sized from the deployment, not from the old single-process server: a fixed
+# worker limit of four described wsgiref's four threads, but under gunicorn it
+# would refuse the fifth of sixteen servable requests.  See starfield/capacity.py.
+HEAVY_LIMIT = capacity.heavy_slots()
+WORKER_LIMIT = capacity.worker_slots()
 # scrypt costs 32 MiB per hash, so the legacy server ran at most two at once.
-# In-process that cap became two per gunicorn worker, which is why it is a
-# shared gate now as well.
-AUTH_LIMIT = 2
+AUTH_LIMIT = capacity.auth_slots()
 LEASE_SECONDS = 60
 POLL_SECONDS = 0.05
 # How long an unreachable Redis is skipped before the gate tries it again.
