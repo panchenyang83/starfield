@@ -10,6 +10,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -33,6 +34,8 @@ REDIS_CONF = DEPLOY / "redis-starfield.conf"
 NGINX_HTTP = DEPLOY / "nginx-http.conf"
 NGINX_API = DEPLOY / "nginx-api.conf"
 NGINX_STATIC = DEPLOY / "nginx-static.conf"
+NGINX_TLS = DEPLOY / "nginx-tls.conf"
+NGINX_DOCTOR = DEPLOY / "nginx-doctor.sh"
 JOURNALD = DEPLOY / "journald-starfield.conf"
 GUNICORN = ROOT / "starfield" / "gunicorn_conf.py"
 
@@ -282,7 +285,8 @@ class DeployUnitTests(unittest.TestCase):
         for needle in ("/api/readyz", "rollback_to_legacy.sh", "backup.sh --verify",
                        "journalctl -u starfield-django", "X-Request-Id",
                        "starfield:gate:", "503 code=busy", "503 code=storage",
-                       "systemctl list-timers"):
+                       "systemctl list-timers", "starfield-nginx-doctor",
+                       "1.30.6", "CVE-2026-97629"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, body)
 
@@ -318,6 +322,120 @@ class DeployUnitTests(unittest.TestCase):
         self.assertIn("/etc/nginx/snippets/starfield-static.conf", body)
         self.assertIn("rollback_to_legacy.sh", body)
 
+    def test_the_tls_snippet_turns_session_tickets_off(self):
+        body = text(NGINX_TLS)
+        # CVE-2026-97629: the third rotating ticket key is never written into
+        # the worker, so a default build signs tickets an attacker can forge.
+        self.assertIn("ssl_session_tickets off;", body)
+        self.assertIn("ssl_protocols TLSv1.2 TLSv1.3;", body)
+        self.assertIn("ssl_session_cache shared:", body)
+        # The snippet is shared by every site: it must not pick a certificate.
+        self.assertNotIn("ssl_certificate", body)
+        self.assertNotIn("server_name", body)
+
+    def test_installer_installs_the_tls_snippet_and_the_doctor(self):
+        body = text(INSTALL)
+        self.assertIn("nginx-tls.conf", body)
+        self.assertIn("/etc/nginx/snippets/starfield-tls.conf", body)
+        # The binary comes from the distribution, so the doctor has to live on
+        # the box and be rerunnable after every upgrade.
+        self.assertIn("nginx-doctor.sh", body)
+        self.assertIn("/usr/local/sbin/starfield-nginx-doctor", body)
+        self.assertIn("starfield-nginx-doctor", body.split("cat <<'DONE'")[-1])
+
+    def test_the_doctor_knows_the_upstream_baselines(self):
+        body = text(NGINX_DOCTOR)
+        self.assertIn("BASELINE_STABLE=1.30.6", body)
+        self.assertIn("BASELINE_MAINLINE=1.31.7", body)
+        # Both lines matter: 1.31.0-1.31.6 are newer than 1.30.6 yet unpatched.
+        self.assertIn("1.31.0", body)
+        for cve in ("CVE-2026-15176", "CVE-2026-93479", "CVE-2026-95101",
+                    "CVE-2026-97205", "CVE-2026-97629"):
+            with self.subTest(cve=cve):
+                self.assertIn(cve, body)
+        self.assertIn("nginx -T", body)
+        self.assertIn("--patched", body)
+        self.assertIn("--strict", body)
+        self.assertIn("exit 2", body)
+        self.assertIn("exit 1", body)
+
+    @staticmethod
+    def _fake_nginx(root, version, config):
+        binary = root / "bin" / "nginx"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        body = [
+            "#!/usr/bin/env bash",
+            'if [ "$1" = "-v" ]; then echo "nginx version: nginx/%s" >&2; exit 0; fi' % version,
+            'if [ "$1" = "-T" ]; then cat <<\'EOF\'',
+            config,
+            "EOF",
+            "exit 0; fi",
+            "exit 0",
+            "",
+        ]
+        binary.write_text("\n".join(body), encoding="utf-8")
+        binary.chmod(0o755)
+        return binary
+
+    def _run_doctor(self, version, config, *flags, with_nginx=True):
+        if shutil.which("bash") is None:
+            self.skipTest("no bash to run the doctor")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            if with_nginx:
+                self._fake_nginx(root, version, config)
+            env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + "/usr/bin:/bin")
+            env.pop("STARFIELD_DATABASE", None)
+            try:
+                with tempfile.TemporaryFile() as sink:
+                    result = subprocess.run(["bash", str(NGINX_DOCTOR)] + list(flags),
+                                            cwd=str(ROOT), env=env, stdout=sink,
+                                            stderr=sink, timeout=120)
+                    sink.seek(0)
+                    output = sink.read().decode("utf-8", "replace")
+            except (PermissionError, OSError) as error:
+                self.skipTest("cannot spawn bash here: %s" % (error,))
+        return result.returncode, output
+
+    def test_the_doctor_asks_for_a_patch_and_warns_about_session_tickets(self):
+        code, output = self._run_doctor(
+            "1.26.3",
+            "ssl_session_cache shared:SSL:10m;\nserver_tokens off;\n"
+            "location ^~ /tools/ { return 404; }")
+        self.assertEqual(code, 1, output)
+        self.assertIn("低于上游修复线", output)
+        self.assertIn("CVE-2026-97629", output)
+        self.assertIn("--patched", output)
+
+    def test_the_doctor_is_happy_on_a_patched_box(self):
+        code, output = self._run_doctor(
+            "1.31.7",
+            "ssl_session_cache shared:SSL:10m;\nssl_session_tickets off;\n"
+            "server_tokens off;\nssl_protocols TLSv1.2 TLSv1.3;\n"
+            "location ^~ /tools/ { return 404; }")
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS", output)
+
+    def test_the_doctor_fails_a_strict_run_on_an_old_nginx(self):
+        code, output = self._run_doctor("1.26.3", "server_tokens off;", "--strict")
+        self.assertEqual(code, 2, output)
+        self.assertIn("FAIL", output)
+
+    def test_the_doctor_treats_mtls_with_default_tickets_as_a_breach(self):
+        code, output = self._run_doctor(
+            "1.26.3",
+            "ssl_session_cache shared:SSL:10m;\nssl_verify_client on;\n"
+            "server_tokens off;",
+            "--patched")
+        self.assertEqual(code, 2, output)
+        self.assertIn("客户端证书绕过", output)
+
+    def test_the_doctor_skips_when_nginx_is_not_installed(self):
+        code, output = self._run_doctor("", "", with_nginx=False)
+        self.assertEqual(code, 0, output)
+        self.assertIn("SKIP", output)
+        self.assertIn("未安装 nginx", output)
+
     def test_shell_scripts_parse(self):
         if shutil.which("bash") is None:
             self.skipTest("no bash to syntax-check the scripts")
@@ -332,13 +450,14 @@ class DeployUnitTests(unittest.TestCase):
         if probe.returncode not in (0, 2):
             self.skipTest("bash is not usable here")
         for script in (INSTALL, INSTALL_LEGACY, SWITCH, BACKUP_SCRIPT, UPTIME_SCRIPT,
-                       ROLLBACK):
+                       ROLLBACK, NGINX_DOCTOR):
             with self.subTest(script=script.name):
                 result = subprocess.run(["bash", "-n", str(script)],
                                         stdout=subprocess.DEVNULL,
                                         stderr=subprocess.PIPE, timeout=60)
                 self.assertEqual(result.returncode, 0,
                                  result.stderr.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

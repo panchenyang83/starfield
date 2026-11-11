@@ -128,6 +128,16 @@ install -d -m 0755 /etc/nginx/snippets
 install -m 0644 "$ROOT/deploy/nginx-http.conf" /etc/nginx/snippets/starfield-limits.conf
 install -m 0644 "$ROOT/deploy/nginx-api.conf" /etc/nginx/snippets/starfield-api.conf
 install -m 0644 "$ROOT/deploy/nginx-static.conf" /etc/nginx/snippets/starfield-static.conf
+# Optional TLS hardening (session tickets off); include it inside the HTTPS
+# server{} if you want the mitigation for the 2026-10 nginx CVEs.
+install -m 0644 "$ROOT/deploy/nginx-tls.conf" /etc/nginx/snippets/starfield-tls.conf
+
+# The doctor answers "is this box's nginx patched", which is a per-host fact we
+# cannot pin in the repo: the binary comes from the distribution.
+install -m 0755 "$ROOT/deploy/nginx-doctor.sh" /usr/local/sbin/starfield-nginx-doctor
+if ! /usr/local/sbin/starfield-nginx-doctor; then
+    echo 'nginx 体检有需要确认的项；处置见 deploy/RUNBOOK.md 的「nginx 版本基线与 CVE 响应」。'
+fi
 
 # --- journald cap ------------------------------------------------------
 # The access log is one line per request; without a cap it can fill the data
@@ -145,9 +155,11 @@ installed.  Remaining manual steps:
    and inside the star.wmmath.xin server{} add
        include /etc/nginx/snippets/starfield-api.conf;
        include /etc/nginx/snippets/starfield-static.conf;   # the static frontend
+       include /etc/nginx/snippets/starfield-tls.conf;      # optional TLS hardening
        (if that server{} already has a "location /" block for /var/www/starfield,
         remove it first: two location / blocks in one server is a config error)
 2. nginx -t && systemctl reload nginx
-3. deploy/switch_to_django.sh   (backup, stop the old unit, start the new one)
-4. deploy/rollback_to_legacy.sh if you ever need to go back (see deploy/RUNBOOK.md)
+3. sudo starfield-nginx-doctor   (version baseline + the 2026-10 nginx CVEs)
+4. deploy/switch_to_django.sh   (backup, stop the old unit, start the new one)
+5. deploy/rollback_to_legacy.sh if you ever need to go back (see deploy/RUNBOOK.md)
 DONE
