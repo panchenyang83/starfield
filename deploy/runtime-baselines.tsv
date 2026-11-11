@@ -1,0 +1,63 @@
+# starfield 运行时漏洞基线（由 deploy/runtime-doctor.py 读取）。
+#
+# 列：product <TAB> branch <TAB> minimum <TAB> cves <TAB> note <TAB> role
+#   product  运行时名（与 doctor 的探测项一一对应）
+#   branch   主干分支：python/django/php/tomcat/go 用 major.minor，node 用 major，
+#            其余用 any（表示不分分支）。java/dotnet/cargo 记 manual：发行版 backport
+#            版本号不同，脚本无法判断，只能人工核对。
+#   minimum  该分支在上游的修复版本（manual 表示人工核对）
+#   cves     相关公告编号，逗号分隔，用于 report 与 grep
+#   note     给运维看的一句话
+#   role     这个运行时在本项目里的角色：
+#              used   = 生产运行时（python / django / nginx）
+#              dev    = 只有开发与 CI 用（pip / node）
+#              unused = 本项目不用；机器上装了只显示版本并标 NOTE，不参与退出码
+#
+# 数据来源是各项目官方公告页（2026-10-24 核对）：
+#   python   python.org 2026-10-01 / 2026-10-21 安全发布
+#   django   djangoproject.com 2026-10-06（6.1.2 / 6.0.9 / 5.2.18）
+#   node     nodejs.org 2026-10-21 安全发布（26.12.1 / 24.22.1 / 22.23.4）
+#   php      php.net 2026-10-21 安全公告（两个未授权 RCE）
+#   tomcat   tomcat.apache.org 2026-10-12（11.0.27 / 10.1.61 / 9.0.123）
+#   go       go.dev 2026-10-08（1.27.2 / 1.26.9）
+#   rust     blog.rust-lang.org 2026-10-20（rustup 1.29.2）与 2026-05-25（Cargo）
+#   litellm  LiteLLM 1.83.7 / 1.83.9 安全修复 + Check Point 2026-10-13 披露
+#   java     Oracle CPU 2026-10-20 / OpenJDK 公告
+#   dotnet   .NET 2026-10-13 servicing（10.0.13 等）
+#   nginx    2026-10-14 公告（1.30.6 stable / 1.31.7 mainline），细节由 nginx-doctor 负责
+#
+# 生产栈：python + django + gunicorn + redis + SQLite，边缘是 nginx；dist/ 是
+# 无构建的浏览器 ES module，所以生产不需要 node。redis 不在本表（由发行版跟踪，
+# 且闸门/缓存依赖它的 noeviction 语义，升级前先看 RUNBOOK 第 3 节）。
+#
+# 升级基线时请连同行尾日期一起改，并跑 tests/test_runtime_doctor.py。
+
+python	3.10	3.10.22	CVE-2026-19553,CVE-2026-15310,CVE-2026-19672,CVE-2026-19445,CVE-2026-17084,CVE-2026-15806,CVE-2026-82049,CVE-2026-87910	生产运行时（3.10 仍受上游安全支持）；升级走发行版或 python.org	used
+python	3.11	3.11.17	CVE-2026-19553,CVE-2026-15310,CVE-2026-19672,CVE-2026-19445,CVE-2026-17084,CVE-2026-15806,CVE-2026-82049,CVE-2026-87910	同上	used
+python	3.12	3.12.15	CVE-2026-19553,CVE-2026-15310,CVE-2026-19672,CVE-2026-19445,CVE-2026-17084,CVE-2026-15806,CVE-2026-82049,CVE-2026-87910	同上	used
+python	3.13	3.13.17	CVE-2026-19553,CVE-2026-15310,CVE-2026-19672,CVE-2026-19445,CVE-2026-17084,CVE-2026-15806,CVE-2026-82049,CVE-2026-87910	3.13.17 是 2026-10-21 的 special security release（eMudhra/emSign CA 事件）	used
+python	3.14	3.14.9	CVE-2026-19553,CVE-2026-15310,CVE-2026-19672,CVE-2026-19445,CVE-2026-17084,CVE-2026-15806,CVE-2026-82049,CVE-2026-87910	同上；3.14.9 含 CA 修复	used
+python	3.15	3.15.1	CVE-2026-19553,CVE-2026-15310,CVE-2026-19672,CVE-2026-19445,CVE-2026-17084,CVE-2026-15806,CVE-2026-82049,CVE-2026-87910	3.15 是新分支；本项目未在 3.15 上验证，见 README 的 Python 要求（3.10+）	used
+django	5.2	5.2.18	CVE-2026-77050,CVE-2026-84429,CVE-2026-87890,CVE-2026-87975,CVE-2026-15307,CVE-2026-15830	requirements.txt 已钉 5.2.18；本项目唯一直接依赖的 Web 框架	used
+django	6.0	6.0.9	CVE-2026-77050,CVE-2026-84429,CVE-2026-87890,CVE-2026-87975,CVE-2026-15307,CVE-2026-15830	若将来升到 6.0，至少 6.0.9	used
+django	6.1	6.1.2	CVE-2026-77050,CVE-2026-84429,CVE-2026-87890,CVE-2026-87975,CVE-2026-15307,CVE-2026-15830	若将来升到 6.1，至少 6.1.2	used
+pip	any	26.2.2		2026-10-21 起 pip 26.2.2 内置 certifi 2026.10.19（eMudhra/emSign CA 事件）；install_django.sh 会 pip install --upgrade pip	dev
+node	22	22.23.4	CVE-2026-111497,CVE-2026-105483,CVE-2026-106069,CVE-2026-105482	开发与 CI 工具（dist/ 是无构建的浏览器 ES module，生产不需要 node；tests/*.mjs 只在 CI 跑）	dev
+node	24	24.22.1	CVE-2026-111497,CVE-2026-105483,CVE-2026-106069,CVE-2026-105482	开发与 CI 工具（dist/ 是无构建的浏览器 ES module，生产不需要 node；tests/*.mjs 只在 CI 跑）	dev
+node	26	26.12.1	CVE-2026-111497,CVE-2026-105483,CVE-2026-106069,CVE-2026-105482	开发与 CI 工具（dist/ 是无构建的浏览器 ES module，生产不需要 node；tests/*.mjs 只在 CI 跑）	dev
+php	8.2	8.2.35	CVE-2026-109618,CVE-2026-109619	本项目不使用 PHP；两个未授权 RCE，官方说更新是唯一安全选择	unused
+php	8.3	8.3.36	CVE-2026-109618,CVE-2026-109619	同上	unused
+php	8.4	8.4.27	CVE-2026-109618,CVE-2026-109619	同上	unused
+php	8.5	8.5.12	CVE-2026-109618,CVE-2026-109619	同上	unused
+tomcat	9.0	9.0.123	CVE-2026-103119,CVE-2026-101356,CVE-2026-101296,CVE-2026-93446,CVE-2026-88041,CVE-2026-80353	本项目不使用 Tomcat/Java；CVE-2026-101296 可让 JNDIRealm 认证 fail open	unused
+tomcat	10.1	10.1.61	CVE-2026-103119,CVE-2026-101356,CVE-2026-101296,CVE-2026-93446,CVE-2026-88041,CVE-2026-80353	同上	unused
+tomcat	11.0	11.0.27	CVE-2026-103119,CVE-2026-101356,CVE-2026-101296,CVE-2026-93446,CVE-2026-88041,CVE-2026-80353	同上	unused
+go	1.26	1.26.9	CVE-2026-78659,CVE-2026-78667	本项目不使用 Go；两个都是标准库 net/http 的 DoS/注入	unused
+go	1.27	1.27.2	CVE-2026-78659,CVE-2026-78667	同上	unused
+rustup	any	1.29.2	CVE-2026-111943	本项目不使用 Rust；rustup 1.29.2 更新 rustls-webpki / webpki-root-certs（eMudhra/emSign CA，RUSTSEC-2026-0382）	unused
+cargo	any	manual	CVE-2026-5222,CVE-2026-5223	本项目不使用 Cargo；两个 CVE 需要“能向 registry 发布 crate”的账号才有风险，人工确认版本	unused
+java	any	manual		本项目不使用 Java/OpenJDK；Oracle CPU 2026-10-20 一次披露 50+ CVE，各发行版 backport 版本号不同，脚本无法判断 → 人工核对（Azul/Oracle/发行版公告）	unused
+dotnet	any	manual	CVE-2026-66822,CVE-2026-58280,CVE-2026-70174,CVE-2026-87697	本项目不使用 .NET；2026-10-13 servicing 修 RCE/DoS/信息泄露，按 dotnet 官方公告核对 8.0/9.0/10.0	unused
+litellm	any	1.83.10	CVE-2026-42208,CVE-2026-42271,CVE-2026-35029,CVE-2026-59823	本项目不使用 LiteLLM（只在 venv 里装了才体检）；1.83.7 修 SQLi，1.83.9 修 /config/update 缺授权与 user_config SSRF	unused
+nginx	1.30	1.30.6	CVE-2026-15176,CVE-2026-93479,CVE-2026-95101,CVE-2026-97629,CVE-2026-97205	nginx 的细节检查由 starfield-nginx-doctor 负责，这里只做版本兜底	used
+nginx	1.31	1.31.7	CVE-2026-15176,CVE-2026-93479,CVE-2026-95101,CVE-2026-97629,CVE-2026-97205	同上（1.31.0-1.31.6 比 1.30.6 新但未修复）	used

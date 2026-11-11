@@ -60,6 +60,21 @@ jobs:
         run: python -m unittest tests.test_seed_demo -v
       - name: Deployment unit
         run: python -m unittest tests.test_deploy_unit -v
+      - name: Runtime baselines and the doctor
+        run: |
+          python -m unittest tests.test_runtime_doctor -v
+          # The doctor must run end to end on a clean runner. Its exit code is
+          # a per-box verdict (a stale patch level is exit 1), so only the
+          # JSON shape is asserted here.
+          python deploy/runtime-doctor.py --json > /tmp/runtime.json || true
+          python - <<'PY'
+          import json
+          report = json.load(open("/tmp/runtime.json", encoding="utf-8"))
+          rows = {row["product"]: row for row in report["rows"]}
+          assert rows["python"]["status"] != "skip", "python must be detected"
+          assert report["exit"] in (0, 1, 2), report["exit"]
+          print("runtime doctor:", report["summary"], "exit", report["exit"])
+          PY
       - name: Shared request gates
         run: python -m unittest tests.test_gate -v
       - name: Session and graph cache, atomic limits
