@@ -21,7 +21,15 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 TABLES = ["users", "sessions", "nodes", "deleted_nodes", "rate_limits",
           "spaces", "space_files", "space_uploads", "file_gc"]
 # Tables the Django models added after the legacy DDL; migrations create them.
-LATER_TABLES = ["edges"]
+LATER_TABLES = ["edges", "account_bindings", "api_tokens", "moderation_events", "reports"]
+# Columns migration 0006 adds to legacy tables, so the legacy DDL stays the
+# baseline the parity test asserts against.
+LATER_COLUMNS = {
+    "users": {"role", "primary_user_id", "account_kind", "status",
+              "policy_version", "policy_accepted_at"},
+    "nodes": {"responsible_user_id", "ai_generated", "ai_label_version"},
+    "spaces": {"responsible_user_id", "ai_generated", "ai_label_version"},
+}
 
 _workdir = pathlib.Path(tempfile.mkdtemp(dir=ROOT / "tests", prefix=".django-scaffold-"))
 atexit.register(lambda: shutil.rmtree(_workdir, ignore_errors=True))
@@ -74,7 +82,12 @@ class DjangoScaffoldTests(unittest.TestCase):
         self.assertEqual(set(expected), set(TABLES))
         for table in TABLES:
             self.assertIn(table, actual)
-            self.assertEqual(expected[table], actual[table], table)
+            # Legacy columns keep their exact types; the only extra columns are
+            # the responsibility ones 0006 declares, no more and no fewer.
+            extra = set(actual[table]) - set(expected[table])
+            self.assertEqual(extra, LATER_COLUMNS.get(table, set()), table)
+            self.assertEqual({name: actual[table][name] for name in expected[table]},
+                             expected[table], table)
         self.assertNotIn("django_migrations", expected)
         self.assertIn("django_migrations", actual)
 
@@ -175,9 +188,12 @@ class AdoptionTests(unittest.TestCase):
 
     def test_fake_initial_keeps_the_legacy_indexes_without_duplicating_them(self):
         self.adopt()
+        # 0006 adds users_primary/nodes_responsible/spaces_responsible; the
+        # spaces one lands next to the two legacy indexes.
         self.assertEqual(named_indexes(self.path, "spaces"),
                          {"spaces_parent": (False, ("parent_id",)),
-                          "spaces_owner": (False, ("owner_id",))})
+                          "spaces_owner": (False, ("owner_id",)),
+                          "spaces_responsible": (False, ("responsible_user_id",))})
         found = spaces_indexes(self.path)
         self.assertIn((True, ("owner_id", "legacy_key")), found)
         self.assertIn((False, ("parent_id",)), found)
