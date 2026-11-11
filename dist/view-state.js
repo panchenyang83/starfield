@@ -214,3 +214,47 @@ export function diveFrame({ elapsed = 0, plan = {} } = {}) {
   return { phase: 'emerge', t, eased, veil: veil * (1 - t), fov: fov + (43 - fov) * eased };
 }
 
+// --- entering a constellation in place ------------------------------------
+// Every constellation is built around the origin of its own map, so swapping
+// the scene used to drop the reader at the world overview and the new galaxy
+// then appeared wherever the camera came to rest: it looked as if the galaxy
+// popped up in the middle of the world instead of opening where the star was.
+// The transition now pins the new group onto the clicked star, blooms it there
+// and slides the group back to the origin while the camera pulls out.
+export const SYSTEM_FILL = 0.92;        // share of the short screen axis the system covers when framed
+export const SYSTEM_REVEAL = 0.8;       // the bloom starts closer than a legible frame, then pulls out
+export const SYSTEM_MIN_DISTANCE = 22;
+export const SYSTEM_MAX_DISTANCE = 170;
+
+export function constellationExtent(points = []) {
+  let extent = 0;
+  for (const point of points) {
+    if (!Array.isArray(point) || point.length < 3) continue;
+    const distance = Math.hypot(Number(point[0]) || 0, Number(point[1]) || 0, Number(point[2]) || 0);
+    if (Number.isFinite(distance)) extent = Math.max(extent, distance);
+  }
+  return extent;
+}
+
+// How far the camera must sit from the centre of a system for the whole system
+// to fit the screen. The fov is vertical, so a portrait viewport is limited by
+// its width instead.
+export function systemFraming({ extent = 0, fov = 43, aspect = 1.6, fill = SYSTEM_FILL } = {}) {
+  const radius = Math.max(Number(extent) || 0, 4);
+  const degrees = Math.min(100, Math.max(10, Number(fov) || 43));
+  const lens = Math.tan(degrees * Math.PI / 360);
+  const span = lens * Math.min(1, Math.max(0.35, Number(aspect) || 1));
+  const share = Math.min(1.4, Math.max(0.4, Number(fill) || SYSTEM_FILL));
+  const distance = radius * share / Math.max(span, 0.05);
+  return Math.min(SYSTEM_MAX_DISTANCE, Math.max(SYSTEM_MIN_DISTANCE, Math.round(distance * 10) / 10));
+}
+
+// The reveal starts a little inside the legible frame so the system reads as
+// something the reader flew into; it never starts inside the cloud itself,
+// where the nearest stars would be behind the camera.
+export function revealDistance({ extent = 0, fov = 43, aspect = 1.6 } = {}) {
+  const radius = Math.max(Number(extent) || 0, 4);
+  const framed = systemFraming({ extent, fov, aspect }) * SYSTEM_REVEAL;
+  return Math.round(Math.min(SYSTEM_MAX_DISTANCE, Math.max(radius * 1.2, framed)) * 10) / 10;
+}
+

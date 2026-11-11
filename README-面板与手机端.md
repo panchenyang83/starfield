@@ -48,12 +48,20 @@ GitHub 功能分支提交和服务器更新是两步；本次保持 PR 未合并
 - 从全局点进一个星系（或从星系点进子空间）时，镜头沿当前视线冲向那颗星，FOV 从 43° 收到
   34°，同时一层径向冷光遮罩升起；遮罩最亮的那一帧才替换场景，所以不会看到旧星星消失、
   新星星突然出现的硬切。
+- 新星系不会重建在全局中心：整个星图组先钉在刚点的那颗星上，再随镜头拉开滑回自己
+  坐标系的原点。于是它看起来是从那颗星里绽开、就地放大，而不是在画面中央凭空出现。
+  标注、引用连线和选中环都跟着同一个偏移走，不会错位；任何镜头动作前都会先把偏移归零，
+  世界坐标始终一致。
 - 随后 900 ms 缓出到该星系上次看到的位置（没看过则回到总览），光晕退去、FOV 复原。
+  起手距离由 `systemFraming` / `revealDistance` 按星座半径、FOV 和视口宽高比算出，
+  竖屏会自动退得远一些；只有一颗星时也不会把镜头塞进它里面。
 - 没有起点坐标时（例如直接打开链接）只闪 260 ms 遮罩；系统设置「减少动态效果」时整段
   跳过，遮罩也被 CSS 隐藏。
 - 参数集中在 `dist/view-state.js`（`DIVE_MS` 620、`EMERGE_MS` 900、`DIVE_DISTANCE` 6.5、
-  `DIVE_FOV` 34、`DIVE_VEIL` 0.55、`BLINK_MS` 260），调手感只改这一处，`tests/view-state.test.mjs`
-  有对应断言。
+  `DIVE_FOV` 34、`DIVE_VEIL` 0.55、`BLINK_MS` 260、`SYSTEM_FILL` 0.92、`SYSTEM_REVEAL` 0.8、
+  `SYSTEM_MIN_DISTANCE` 22、`SYSTEM_MAX_DISTANCE` 170），调手感只改这一处；
+  `tests/view-state.test.mjs` 断言取景数学，`tests/dive.test.mjs` 断言 `dist/scene.js` 的接线
+  （偏移先于 `setNodes`、`fromContent`/`toContent`、`settleContent`）没被改掉。
 - 没有引入 GSAP 或 canvas 覆盖层：动画复用了原有的渲染循环与镜头缓动，零新增依赖。
 
 ## 引用：把关系写成一句话
