@@ -26,6 +26,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 8 | `feature/edges` | 显式引用边：`edges` 表与三个端点，空间页底部的「引用 / 被引用」面板与按搜索挑选目标 | 已提交 PR（#14） |
 | 9 | `feature/pilot` | 书房试点：`seed_demo` 把一间带 5 篇阅读笔记的示例书房写进数据库（与真实内容同路径、同权限），作品范围加类型筛选 | 已提交 PR |
 | 10 | `feature/dive` | 进入/离开星系的俯冲动画（零依赖，在既有 RAF 里做）；结构化访问日志与 `X-Request-Id`；每分钟健康探针与可选告警钩子；备份 manifest（sha256）、`--verify` 恢复演练与异地副本 | 已提交 PR |
+| 11 | `feature/readyz` | `GET /api/readyz` 就绪探针（库可写 + 迁移/磁盘/上传目录/Redis）；回滚脚本、一页运维手册、静态站安全头、journald 上限 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -61,6 +62,7 @@ api/deletion.py                  删除预览与级联删除
 api/views.py                     路由与响应，含静态预览、并发闸门与超时
 api/migrations/0002_space_indexes.py  --fake-initial 跳过的索引，改用幂等迁移补齐
 api/migrations/0003_performance_indexes.py 热点查询索引（接管后真实执行）
+api/readiness.py                 就绪探针：库可写、迁移补齐、磁盘余量、上传目录、Redis
 api/request_log.py               每个请求一行结构化 JSON（隐私：不含查询串/Cookie/正文）
 api/tools.py                     只读运维面板（HTMX + Alpine）
 api/tool_urls.py                 面板路由
@@ -71,14 +73,18 @@ templates/tools/                 面板模板（服务端渲染，无前端构�
 deploy/starfield-django.service  新的 systemd 单元（gunicorn，端口与旧单元相同）
 deploy/install_django.sh         安装脚本：用户、目录、venv、单元、timer、Nginx 片段
 deploy/switch_to_django.sh       从旧单元切到新单元（带备份与自动回滚）
+deploy/rollback_to_legacy.sh     把 8091 交还给旧单元（数据库不回退）
 deploy/nginx-http.conf           http{} 片段：limit_req/limit_conn 两个 zone、server_tokens
 deploy/nginx-api.conf            server{} 片段：限流、转发头、拒绝 /tools
+deploy/nginx-static.conf        location / 片段：静态站安全头与 ETag 缓存
 deploy/backup.sh                 在线备份（sqlite3 backup API + files/ 硬链接快照）
 deploy/starfield-backup.{service,timer}    每日备份 timer
 deploy/starfield-maintain.{service,timer}  每周 optimize_database timer
 deploy/uptime_check.sh                       健康探针（每分钟，失败可转发到钩子）
 deploy/starfield-uptime.{service,timer}     探针 timer
 deploy/redis-starfield.{service,conf}      独立 Redis 实例（127.0.0.1:6380，带密码）
+deploy/journald-starfield.conf            journal 上限与速率（访问日志不丢事故行）
+deploy/RUNBOOK.md                         一页运维手册：体检、症状处置、恢复、回滚
 backend/                         旧实现，阶段 3 之后仍可用于回滚
 ```
 
@@ -147,6 +153,7 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
 ## 接口（阶段 3 已全部由 Django 实现）
 
 - `GET /api/health`
+- `GET /api/readyz`（就绪：200 `ok`/`degraded`，503 `down`；`detail` 只给回环）
 - `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`、
   `POST /api/auth/password`
 - `GET /api/session`
@@ -468,6 +475,40 @@ SQLite 版限流靠写锁串行化，多 worker 时每个进程各算一份配�
       systemctl list-units --state=failed
       journalctl -u starfield-uptime.service -n 20
 
+## 就绪检查、回滚与运维手册（阶段 11）
+
+`GET /api/health` 回答「进程还活着」，`GET /api/readyz` 回答「这台机器现在能不能接流量」。
+
+| 检查 | 通过条件 | 失败判定 |
+| --- | --- | --- |
+| `database` | 能以 `mode=rw` 打开，且拿得到 `BEGIN IMMEDIATE` 写锁 | 缺失/损坏 → down；锁被别人占 → `busy`（**仍算健康**） |
+| `migrations` | 没有未应用的迁移 | 有 → down（第一个写请求就会 500） |
+| `disk` | 空闲 ≥ max(512 MiB, 3%) | 低于 → down |
+| `uploads` | `files/` 可写，或还没有人上传 | 不可写 → degraded |
+| `redis` | `PING` 通，或根本没有配置 | 配了却连不上 → degraded |
+
+200 表示 `ok` / `degraded`，503 表示 `down`。`detail`（库路径、待应用迁移名、空闲字节、
+Redis 异常类型）**只给回环请求**：带 `X-Forwarded-For` 的请求（Nginx 一定会加）就算
+`REMOTE_ADDR` 是 127.0.0.1 也拿不到，避免把磁盘余量与库路径告诉外面。
+
+写锁是**故意试**的：只读探针在满盘或只读挂载上照样通过，而那正是最该摘流量的时刻；
+反过来「锁被别的进程占着」说明有人正在写，不是坏了，所以只报 `busy`、不报 down——
+否则负载均衡会把唯一能用的实例摘掉。
+
+- `deploy/RUNBOOK.md`：一页纸。服务地图、一分钟体检（`is-active`、health、readyz 语义、
+  `list-timers`、`df`）、症状→处置表（503 overloaded/busy/storage、429、500 配
+  `X-Request-Id` grep、502/504、`/tools` 用 SSH 隧道、disk low、migrations pending、
+  redis error 降级、scrypt 两个槽）、闸门卡住的清理法（只删 `starfield:gate:*`，别 FLUSHALL）。
+- `deploy/rollback_to_legacy.sh`：`--dry-run` 先看；真执行时先 `disable --now starfield-django`
+  再 `enable --now starfield-api`（两个单元都绑 8091，不能并存），起来后轮询 `/api/health`。
+  它会明确提示**数据库不回退**：旧服务会忽略 `django_migrations` 与 Django 新建的索引。
+- `deploy/nginx-static.conf`：静态站以前一条安全响应头都没有。现在有 HSTS、`nosniff`、
+  `Referrer-Policy`、`X-Frame-Options: DENY` 与 CSP。`script-src` 必须留 `'unsafe-inline'`
+  ——`dist/index.html` 的 importmap 是内联的，且 importmap 不能外链；pdf.js 的 worker 与预览
+  走 blob，所以 `worker-src` / `frame-src` 放 `blob:`。SPA 用 `location.hash` 路由，未知路径
+  就该真 404，因此是 `try_files $uri $uri/ =404`，不是回退到 index.html。
+- `deploy/journald-starfield.conf`：`SystemMaxUse=500M`、保留 30 天。访问日志每请求一行，
+  默认 `RateLimitBurst` 在负载下会丢的恰好是解释事故的那几行，所以提到 20000。
 ## 前端边界：`dist/` SPA 与 `/tools` 面板
 
 仓库里有两个前端，是**并列的两套渲染**，不是一个没融进另一个：
@@ -516,9 +557,11 @@ Django 只提供 `/api`。把 SPA 改成 Django 模板会丢掉离线可用、�
 `/var/backups/starfield`；建 `/opt/starfield/venv` 并 `pip install -r requirements.txt`；
 写 `/etc/starfield/starfield.env`（0600）；`--with-redis` 时装 `redis-server` 并生成
 独立实例的配置 `/etc/redis/starfield.conf`（`127.0.0.1:6380`、随机 `requirepass`、
-`maxmemory-policy noeviction`、不落盘）与单元 `redis-starfield.service`；把 5 个
-unit/timer 装进 `/etc/systemd/system` 并启用两个 timer；把两个 Nginx 片段复制到
-`/etc/nginx/snippets/`，**不修改** `nginx.conf`，最后打印需要手工 include 的两行。
+`maxmemory-policy noeviction`、不落盘）与单元 `redis-starfield.service`；把 7 个
+unit/timer 装进 `/etc/systemd/system` 并启用三个 timer；把三个 Nginx 片段复制到
+`/etc/nginx/snippets/`，把 `journald-starfield.conf` 放进
+`/etc/systemd/journald.conf.d/`（日志上限），**不修改** `nginx.conf`，最后打印需要手工
+include 的三行。
 
 ### 2. Nginx
 
@@ -527,11 +570,17 @@ unit/timer 装进 `/etc/systemd/system` 并启用两个 timer；把两个 Nginx 
 
     include /etc/nginx/snippets/starfield-limits.conf;   # http{}
     include /etc/nginx/snippets/starfield-api.conf;      # server{}
+    include /etc/nginx/snippets/starfield-static.conf;   # server{}
     nginx -t && systemctl reload nginx
 
-片段做三件事：`limit_req`（每 IP 30r/s，burst 120）与 `limit_conn`（每 IP 20 个连接）
-在 Django 之前挡住洪峰，超限回 503；补 `X-Forwarded-For` 与安全响应头；把 `/tools`
-整体 404。
+如果那个 `server{}` 里已经有 `location /`（默认站点常见），先删掉它：一个 server 里
+两个 `location /` 是配置错误，`nginx -t` 会直接失败。
+
+两个片段分工：`starfield-api.conf` 用 `limit_req`（每 IP 30r/s，burst 120）与
+`limit_conn`（每 IP 20 个连接）在 Django 之前挡住洪峰，超限回 503；补
+`X-Forwarded-For` 与安全响应头；把 `/tools` 整体 404。`starfield-static.conf` 管
+`/var/www/starfield` 的静态站：`Cache-Control: no-cache`（无内容哈希，靠 ETag 走 304）
+加上 HSTS / `nosniff` / `Referrer-Policy` / `X-Frame-Options` / CSP。
 
 ### 3. 容量
 
@@ -631,10 +680,14 @@ starfield-maintain.timer`。
   查询且私有 root 隐藏 children、限流 upsert 与过期重置、维护命令、校验命令的分级警告。
 - `tests/test_secret_key.py`：SECRET_KEY 的取值顺序（环境变量 → 指定文件 → `var/`
   下生成 0600 文件）、只读目录退回进程内随机值、源码里不再有公开默认常量。
-- `tests/test_deploy_unit.py`：单元、gunicorn 配置、切换脚本、安装脚本、备份/维护 timer、
-  Redis 实例与两个 Nginx 片段的静态断言（端口 8091、`gthread`、`MemoryMax=50%`、
+- `tests/test_deploy_unit.py`：单元、gunicorn 配置、切换/回滚脚本、安装脚本、备份/维护
+  timer、Redis 实例与两个 Nginx 片段的静态断言（端口 8091、`gthread`、`MemoryMax=50%`、
   `/tools` 两条 `return 404`、`test -x gunicorn`、`verify` 早于 `migrate`、两个 timer 的
-  `Persistent=true`），外加 `bash -n` 语法检查。
+  `Persistent=true`），运维手册必须覆盖的症状清单、静态站的 HSTS/CSP/无 `proxy_pass`、
+  journald 的容量与速率上限、安装脚本会装静态片段与 journald 配置，外加 `bash -n` 语法检查。
+- `tests/test_readyz.py`：健康时 200 且带 `detail`；带 `X-Forwarded-For` 时不给 `detail`；
+  未应用迁移、磁盘不足、库文件缺失 → 503 `down`；另一个连接持有写锁 → `busy` 但仍 200；
+  Redis 连不上、上传目录不可写 → `degraded`；`/api/health` 不跟着变重；`/api/readyz/` 是 404。
 - `tests/test_gate.py`：Redis 闸门的租约语义（槽位在 worker 间共享、超时轮询、租约过期、
   Redis 不可用时降级为进程内闸门而不是 503 / 500，恢复后自动回到 Redis），
   以及无 Redis 时的进程内退回。
@@ -702,8 +755,10 @@ CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的
 （`pip install fakeredis lupa`，仅该步骤安装）、
 两个真实 HTTP 服务器共享一套 Redis 租约的用例与 `serve.py --dev` 入口用例、
 部署单元与切换脚本断言、Redis 闸门用例、启动检查用例、备份脚本与健康探针用例、访问日志用例、
-`starfield/serve.py` 的
-真实启动探针（含 `Server` 头与尾斜杠 404）以及 gunicorn 的生产路径探针，
+就绪探针用例（含「`X-Forwarded-For` 不给 detail」）、
+`starfield/serve.py` 的真实启动探针（含 `Server` 头与尾斜杠 404）以及 gunicorn 的生产
+路径探针（两条路径都额外断言 `/api/readyz` 返回 `"status":"ok"`，且带
+`X-Forwarded-For` 时拿不到 `detail`），
 最后接管既有库：造一个旧实现的库，先 `verify_legacy_schema` 再 `--fake-initial`，
 断言数据保留、`django_migrations` 正好是 `0001_initial` / `0002_space_indexes` /
 `0003_performance_indexes`、`spaces` 上有 `spaces_parent`、`spaces_owner` 与

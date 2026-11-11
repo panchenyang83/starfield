@@ -21,6 +21,7 @@ from . import deletion as deletion_service
 from . import edges as edge_service
 from . import files as file_service
 from . import gallery as gallery_service
+from . import readiness
 from . import search as search_service
 from . import service
 from . import spaces as spaces_service
@@ -143,6 +144,20 @@ def save_node(request):
 
 def health(request):
     return json_response(200, {"ok": True})
+
+
+def readyz(request):
+    """Readiness: 503 when the database or its disk is unusable.
+
+    The host-level detail (paths, free bytes, pending migrations) is only
+    attached when the request reached the loopback socket directly; a proxied
+    public request gets the verdict and the per-check states, nothing more.
+    """
+    report = readiness.inspect()
+    body = {"ok": report["ok"], "status": report["status"], "checks": report["checks"]}
+    if readiness.is_local(request):
+        body["detail"] = report["detail"]
+    return json_response(200 if report["ok"] else 503, body)
 
 
 def session(request):
@@ -352,6 +367,8 @@ def api(request, path=""):
         if request.method == "GET":
             if target == "health":
                 return health(request)
+            if target == "readyz":
+                return readyz(request)
             if target == "gallery":
                 # The content side of the community: newest public works,
                 # no session, no map.  Bounded by limit (1-20).

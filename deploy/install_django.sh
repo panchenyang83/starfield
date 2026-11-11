@@ -127,6 +127,14 @@ if [ "$WITH_REDIS" = 1 ]; then systemctl enable --now redis-starfield.service; f
 install -d -m 0755 /etc/nginx/snippets
 install -m 0644 "$ROOT/deploy/nginx-http.conf" /etc/nginx/snippets/starfield-limits.conf
 install -m 0644 "$ROOT/deploy/nginx-api.conf" /etc/nginx/snippets/starfield-api.conf
+install -m 0644 "$ROOT/deploy/nginx-static.conf" /etc/nginx/snippets/starfield-static.conf
+
+# --- journald cap ------------------------------------------------------
+# The access log is one line per request; without a cap it can fill the data
+# disk, which is the resource the readiness probe also watches.
+install -d -m 0755 /etc/systemd/journald.conf.d
+install -m 0644 "$ROOT/deploy/journald-starfield.conf" /etc/systemd/journald.conf.d/starfield.conf
+systemctl restart systemd-journald || echo 'journald 配置已安装，但重启失败；请手工执行 systemctl restart systemd-journald'
 
 cat <<'DONE'
 
@@ -136,6 +144,10 @@ installed.  Remaining manual steps:
        include /etc/nginx/snippets/starfield-limits.conf;
    and inside the star.wmmath.xin server{} add
        include /etc/nginx/snippets/starfield-api.conf;
+       include /etc/nginx/snippets/starfield-static.conf;   # the static frontend
+       (if that server{} already has a "location /" block for /var/www/starfield,
+        remove it first: two location / blocks in one server is a config error)
 2. nginx -t && systemctl reload nginx
 3. deploy/switch_to_django.sh   (backup, stop the old unit, start the new one)
+4. deploy/rollback_to_legacy.sh if you ever need to go back (see deploy/RUNBOOK.md)
 DONE

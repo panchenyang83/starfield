@@ -84,6 +84,8 @@ jobs:
           python -m unittest tests.test_uptime_script -v
       - name: Access log and request ids
         run: python -m unittest tests.test_request_log -v
+      - name: Readiness probe
+        run: python -m unittest tests.test_readyz -v
       - name: Production runner smoke test
         env:
           STARFIELD_DATABASE: ${{ github.workspace }}/var/serve-smoke.sqlite3
@@ -95,6 +97,14 @@ jobs:
             sleep 0.2
           done
           curl -fsS http://127.0.0.1:8099/api/health | grep -q '"ok":true'
+          # Readiness answers 200 with detail on the box, and hides the detail
+          # from a request that arrives through a proxy.
+          curl -fsS http://127.0.0.1:8099/api/readyz | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:8099/api/readyz | grep -q '"free_bytes"'
+          if curl -fsS -H 'X-Forwarded-For: 203.0.113.9' http://127.0.0.1:8099/api/readyz | grep -q '"free_bytes"'; then
+            echo "readiness detail leaked to a proxied client"
+            exit 1
+          fi
           curl -sI http://127.0.0.1:8099/api/health | grep -qi '^Server: StarfieldAPI'
           # Every answer carries a request id that also appears in the JSON line.
           curl -sI http://127.0.0.1:8099/api/health | grep -qi '^X-Request-Id: [0-9a-f]\{8\}'
@@ -116,6 +126,7 @@ jobs:
             sleep 0.2
           done
           curl -fsS http://127.0.0.1:8098/api/health | grep -q '"ok":true'
+          curl -fsS http://127.0.0.1:8098/api/readyz | grep -q '"status":"ok"'
           curl -sI http://127.0.0.1:8098/api/health | grep -qi '^X-Request-Id: [0-9a-f]\{8\}'
           # The operator panel is off unless asked for, and Nginx denies it anyway.
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8098/tools)" = 404
