@@ -10,12 +10,13 @@
   <script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
 </head>
 <body>
+  <a class="skip-link" href="#fallbackNodes">跳到星系列表</a>
   <div id="universe" aria-label="三维社区星图，拖动旋转，滚轮缩放"></div>
   <div class="vignette" aria-hidden="true"></div>
   <header class="topbar">
     <a class="brand" href="./" aria-label="星屿首页"><span class="brand-star">✧</span><span>星屿<span class="brand-en">STARFIELD</span></span></a>
     <nav class="main-nav" aria-label="主导航"><button id="exploreNav" class="nav-item active">探索星海</button><button id="myNav" class="nav-item">我的星系<span class="nav-dot"></span></button></nav>
-    <div class="header-actions"><div class="search-wrap"><span class="search-icon" aria-hidden="true"></span><input id="search" type="search" placeholder="寻找星星、兴趣或某个人" aria-label="搜索节点" autocomplete="off"><kbd>/</kbd><div id="searchResults" class="search-results" hidden></div></div><button id="createBtn" class="create-button" aria-label="点亮或编辑我的星系"><span>＋</span> 点亮星系</button><button id="accountBtn" class="account-button" aria-label="注册或登录账号"><span class="account-orb" aria-hidden="true">◉</span><span id="accountLabel">登录 / 注册</span></button></div>
+    <div class="header-actions"><div class="search-wrap"><span class="search-icon" aria-hidden="true"></span><input id="search" type="search" placeholder="寻找星星、兴趣或某个人" aria-label="搜索节点" autocomplete="off"><kbd>/</kbd><div id="searchResults" class="search-results" hidden></div></div><button id="viewToggle" class="view-toggle" type="button" aria-pressed="false" aria-label="切换到列表视图" title="切换到列表视图"><span class="view-toggle-icon" aria-hidden="true">≣</span><span id="viewToggleLabel" class="view-toggle-text">列表</span></button><button id="createBtn" class="create-button" aria-label="点亮或编辑我的星系"><span>＋</span> 点亮星系</button><button id="accountBtn" class="account-button" aria-label="注册或登录账号"><span class="account-orb" aria-hidden="true">◉</span><span id="accountLabel">登录 / 注册</span></button></div>
   </header>
   <main>
     <aside class="left-rail">
@@ -26,7 +27,7 @@
     <div class="map-caption"><span id="viewLabel">全域星图</span><span class="caption-line"></span><span id="viewEnglish">THE OBSERVABLE UNIVERSE</span></div>
     <aside id="detailPanel" class="detail-panel" aria-label="星系详情"></aside>
     <div id="hoverCard" class="hover-card" hidden></div>
-    <div id="fallback" class="fallback" hidden><h2>此设备暂时无法显示三维星空</h2><p>你仍然可以搜索、筛选和打开下方的节点空间。</p><div id="fallbackNodes"></div></div>
+    <section id="fallback" class="star-list" aria-labelledby="listTitle" hidden><div class="star-list-head"><div class="star-list-heading"><h2 id="listTitle">全部星海</h2><p id="listSummary">正在点亮星图…</p></div><button id="listBackToMap" class="control" type="button" title="回到星图视图">回到星图</button></div><div id="fallbackNodes" class="star-list-body" role="list" aria-label="星系列表"></div></section>
   </main>
   <footer class="bottom-bar"><div class="universe-status"><span class="status-light"></span><span><b id="nodeCount">—</b> 个星系<span class="status-separator">·</span><b>5</b> 个兴趣星团</span><small id="cloudStatus">正在连接公共星海 · 示例节点可自由探索</small></div><div class="map-controls" aria-label="星图控制"><button id="rotateBtn" class="control active" aria-label="暂停自动旋转" title="暂停自动旋转"><span>◌</span><span class="control-text">自动巡航</span></button><i></i><button id="zoomOut" class="control symbol" aria-label="缩小" title="缩小">−</button><button id="zoomIn" class="control symbol" aria-label="放大" title="放大">＋</button><i></i><button id="resetBtn" class="control" title="返回全域星图"><span>⌖</span><span class="control-text">全域视角</span></button></div><div class="gesture-guide"><span>拖动旋转</span><span class="tiny-dot">·</span><span>滚轮缩放</span><span class="tiny-dot">·</span><span>点击探索</span></div></footer>
   <div class="map-crosshair" aria-hidden="true"><span></span><i></i><b>Y</b><em>X</em></div>
