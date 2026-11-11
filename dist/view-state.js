@@ -163,3 +163,54 @@ export function draftNotice(draft = {}) {
     ? '已恢复上次未保存的草稿；HTML 文件较大，未随草稿保存，请重新选择文件。'
     : '已恢复上次未保存的草稿。';
 }
+
+// --- the dive between the world map and one constellation -----------------
+// Entering a space used to swap the scene in a single frame, so the camera
+// merely drifted back out of a constellation that had already been replaced.
+// The transition is two segments: accelerate into the star, swap the scene at
+// the closest frame behind a light veil, then ease out of the new one.
+export const DIVE_MS = 620;
+export const EMERGE_MS = 900;
+export const DIVE_DISTANCE = 6.5;
+export const DIVE_FOV = 34;
+export const DIVE_VEIL = 0.55;
+export const BLINK_MS = 260;
+
+const unit = value => Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
+
+export function easeInCubic(t) {
+  const value = unit(t);
+  return value * value * value;
+}
+export function easeOutCubic(t) {
+  const value = unit(t);
+  return 1 - (1 - value) * (1 - value) * (1 - value);
+}
+
+// No origin means the space was opened by a route (a shared link or a page
+// reload): there is no star to fall into, so the scene is swapped behind a
+// short blink and the new map unfolds from wherever the camera was.
+export function divePlan({ hasOrigin = true, reducedMotion = false } = {}) {
+  if (reducedMotion) return { instant: true, diveMs: 0, emergeMs: 0, veil: 0, fov: 43 };
+  if (!hasOrigin) return { instant: false, diveMs: BLINK_MS, emergeMs: 620, veil: DIVE_VEIL * 0.8, fov: 43 };
+  return { instant: false, diveMs: DIVE_MS, emergeMs: EMERGE_MS, veil: DIVE_VEIL, fov: DIVE_FOV };
+}
+
+// What the render loop needs for one frame of the transition: which segment,
+// how far along it is, and the eased values for the camera, the lens and the
+// veil. Pure so tests can walk the timeline without a WebGL context.
+export function diveFrame({ elapsed = 0, plan = {} } = {}) {
+  const { instant = false, diveMs = DIVE_MS, emergeMs = EMERGE_MS, veil = DIVE_VEIL, fov = DIVE_FOV } = plan;
+  if (instant) return { phase: 'done', t: 1, eased: 1, veil: 0, fov: 43 };
+  const time = Math.max(0, elapsed);
+  if (time < diveMs) {
+    const t = diveMs > 0 ? time / diveMs : 1;
+    const eased = easeInCubic(t);
+    return { phase: 'dive', t, eased, veil: veil * eased, fov: 43 + (fov - 43) * eased };
+  }
+  const span = Math.max(emergeMs, 1);
+  const t = Math.min(1, (time - diveMs) / span);
+  const eased = easeOutCubic(t);
+  return { phase: 'emerge', t, eased, veil: veil * (1 - t), fov: fov + (43 - fov) * eased };
+}
+

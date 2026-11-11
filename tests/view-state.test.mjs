@@ -4,6 +4,8 @@ import {
   VIEW_KEY, DRAFT_KEY, DRAFT_HTML_LIMIT,
   normalizeView, parseStoredView, urlView, preferredView, viewControls, listSummary, scopeSummary, cardLabel, mySeat,
   draftPayload, draftIsEmpty, readDraft, draftNotice,
+  DIVE_MS, EMERGE_MS, DIVE_FOV, DIVE_VEIL, BLINK_MS,
+  easeInCubic, easeOutCubic, divePlan, diveFrame,
 } from '../dist/view-state.js';
 
 test('the stored view is normalised to exactly two states', () => {
@@ -117,3 +119,69 @@ test('“我的坐标” is only shown once there is a signed-in constellation',
   assert.deepEqual(mySeat({username: 'tester_1'}, {id: 'user-1', children: []}),
     {label: '@ tester_1', meta: '0 个空间', spaces: 0, tags: 0});
 });
+
+test('the dive eases stop where they should', () => {
+  assert.equal(easeInCubic(0), 0);
+  assert.equal(easeInCubic(1), 1);
+  assert.equal(easeOutCubic(0), 0);
+  assert.equal(easeOutCubic(1), 1);
+  assert.ok(easeInCubic(0.5) < 0.5, 'accelerating: still slow at the midpoint');
+  assert.ok(easeOutCubic(0.5) > 0.5, 'decelerating: already most of the way');
+  assert.equal(easeInCubic(-1), 0, 'values are clamped, never extrapolated');
+  assert.equal(easeOutCubic(2), 1);
+  assert.equal(easeInCubic(undefined), 0);
+});
+
+test('the plan shortens when there is no star to fall into', () => {
+  const dive = divePlan({ hasOrigin: true });
+  assert.equal(dive.instant, false);
+  assert.equal(dive.diveMs, DIVE_MS);
+  assert.equal(dive.emergeMs, EMERGE_MS);
+  assert.equal(dive.fov, DIVE_FOV);
+  const route = divePlan({ hasOrigin: false });
+  assert.equal(route.diveMs, BLINK_MS);
+  assert.ok(route.diveMs < DIVE_MS);
+  assert.equal(route.fov, 43, 'a route-led entry does not narrow the lens');
+  assert.deepEqual(divePlan({ reducedMotion: true }), { instant: true, diveMs: 0, emergeMs: 0, veil: 0, fov: 43 });
+});
+
+test('the dive timeline swaps the scene at the darkest frame', () => {
+  const plan = divePlan({ hasOrigin: true });
+  const start = diveFrame({ elapsed: 0, plan });
+  assert.equal(start.phase, 'dive');
+  assert.equal(start.veil, 0);
+  assert.equal(start.fov, 43);
+  const swapped = diveFrame({ elapsed: DIVE_MS, plan });
+  assert.equal(swapped.phase, 'emerge', 'the swap happens exactly at the end of the fall');
+  assert.equal(swapped.veil, DIVE_VEIL, 'the veil peaks where the scene is rebuilt');
+  assert.equal(swapped.fov, DIVE_FOV, 'the lens is narrowest at the same frame');
+  const settled = diveFrame({ elapsed: DIVE_MS + EMERGE_MS, plan });
+  assert.equal(settled.phase, 'emerge');
+  assert.equal(settled.t, 1);
+  assert.equal(settled.veil, 0);
+  assert.equal(settled.fov, 43);
+  assert.equal(diveFrame({ elapsed: DIVE_MS + EMERGE_MS + 5000, plan }).veil, 0, 'time never runs past the end');
+  assert.equal(diveFrame({ elapsed: -10, plan }).veil, 0, 'negative time stays at the start');
+});
+
+test('the veil only brightens on the way in and only clears on the way out', () => {
+  const plan = divePlan({ hasOrigin: true });
+  let previous = -1;
+  for (let step = 0; step <= 10; step++) {
+    const frame = diveFrame({ elapsed: DIVE_MS * step / 10, plan });
+    assert.ok(frame.veil >= previous, 'the fall brightens monotonically');
+    previous = frame.veil;
+  }
+  previous = Infinity;
+  for (let step = 0; step <= 10; step++) {
+    const frame = diveFrame({ elapsed: DIVE_MS + EMERGE_MS * step / 10, plan });
+    assert.ok(frame.veil <= previous, 'the reveal clears monotonically');
+    previous = frame.veil;
+  }
+});
+
+test('reduced motion swaps the scene without any of it', () => {
+  const frame = diveFrame({ elapsed: 0, plan: divePlan({ hasOrigin: true, reducedMotion: true }) });
+  assert.deepEqual(frame, { phase: 'done', t: 1, eased: 1, veil: 0, fov: 43 });
+});
+

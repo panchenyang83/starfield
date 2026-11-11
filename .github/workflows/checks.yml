@@ -78,8 +78,12 @@ jobs:
           python -m unittest tests.test_serve_entry -v
       - name: Boot checks
         run: python -m unittest tests.test_startup -v
-      - name: Nightly backup script
-        run: python -m unittest tests.test_backup_script -v
+      - name: Nightly backup script and health probe
+        run: |
+          python -m unittest tests.test_backup_script -v
+          python -m unittest tests.test_uptime_script -v
+      - name: Access log and request ids
+        run: python -m unittest tests.test_request_log -v
       - name: Production runner smoke test
         env:
           STARFIELD_DATABASE: ${{ github.workspace }}/var/serve-smoke.sqlite3
@@ -92,6 +96,8 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8099/api/health | grep -q '"ok":true'
           curl -sI http://127.0.0.1:8099/api/health | grep -qi '^Server: StarfieldAPI'
+          # Every answer carries a request id that also appears in the JSON line.
+          curl -sI http://127.0.0.1:8099/api/health | grep -qi '^X-Request-Id: [0-9a-f]\{8\}'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8099/nope)" = 404
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8099/api/health/)" = 404
           kill "$runner"
@@ -110,6 +116,7 @@ jobs:
             sleep 0.2
           done
           curl -fsS http://127.0.0.1:8098/api/health | grep -q '"ok":true'
+          curl -sI http://127.0.0.1:8098/api/health | grep -qi '^X-Request-Id: [0-9a-f]\{8\}'
           # The operator panel is off unless asked for, and Nginx denies it anyway.
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8098/tools)" = 404
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8098/api/health/)" = 404

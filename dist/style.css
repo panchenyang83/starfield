@@ -127,3 +127,10 @@ body.list-view #universe,body.list-view .vignette,body.list-view .map-caption,bo
 .work-kind{min-height:32px;padding:0 12px;font-size:12px;letter-spacing:.04em;color:var(--muted)}
 .work-kind.active{color:var(--ice);border-color:rgba(150,205,255,.45);background:rgba(70,120,190,.18)}
 @media (max-width:700px){.work-kind{min-height:40px;font-size:13px;padding:0 14px}}
+
+/* The dive between the world map and one constellation: a light wash that
+   hides the frame where one scene is replaced by another. Its opacity is
+   driven by scene.js from the dive timeline, never by a CSS transition. */
+.dive-veil{position:fixed;inset:0;z-index:6;pointer-events:none;opacity:0;background:radial-gradient(circle at 50% 46%,rgba(226,240,255,.95),rgba(126,170,255,.34) 40%,rgba(5,8,16,0) 74%)}
+@media (prefers-reduced-motion: reduce){.dive-veil{display:none}}
+

@@ -43,6 +43,9 @@ TEMPLATES = [{
 # contract headers; the gate itself only acts when the slots live in Redis.
 MIDDLEWARE = [
     "api.middleware.SecurityHeadersMiddleware",
+    # Between the header layer and the slot gate: a refused request still gets
+    # its line, and the headers still wrap the gate's own 503.
+    "api.request_log.RequestLogMiddleware",
     "api.middleware.GateMiddleware",
 ]
 
@@ -83,7 +86,10 @@ LOGGING = {
     # The API answers 5xx itself and logs the internal case; Django's own
     # "Service Unavailable" line for every 503 would only add noise.
     "loggers": {"django": {"handlers": ["stderr"], "level": "ERROR"},
-                "django.request": {"handlers": ["stderr"], "level": "CRITICAL"}},
+                "django.request": {"handlers": ["stderr"], "level": "CRITICAL"},
+                # One JSON line per request (api/request_log.py); journald
+                # picks it up, and 5xx lines arrive at ERROR.
+                "starfield.access": {"handlers": ["stderr"], "level": "INFO"}},
 }
 
 from django.db.backends.signals import connection_created

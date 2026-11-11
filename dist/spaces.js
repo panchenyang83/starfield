@@ -2,7 +2,7 @@ import {SPACE_TYPES,escapeText,documentHtml,spaceNodes} from './space-model.js';
 
 export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legacyHtml,login,onDeleted,panels}){
   const stage=document.createElement('section');stage.id='spaceStage';stage.hidden=true;stage.setAttribute('aria-label','当前空间');document.body.append(stage);
-  let current=null,epoch=0,dirty=false,busy=false,previousHash='',disposed=()=>{},sessionOwner=null;
+  let current=null,epoch=0,dirty=false,busy=false,previousHash='',disposed=()=>{},sessionOwner=null,pendingOrigin=null;
   let initialHash=location.hash;
   const views=new Map();
   let headerObserver=null;
@@ -22,13 +22,16 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     }
   }
   const canLeave=()=>!busy&&(!dirty||confirm('还有未保存的内容，确定离开吗？建议先保存或导出。'));
-  function go(sid){if(!canLeave()){if(busy)notify('正在保存或上传，请稍候。');return;}dirty=false;location.hash=`space/${sid}`;}
+  // origin is the star the reader clicked in the current map; the map uses it
+  // as the point to dive into before the next scene is built.
+  function go(sid,origin=null){if(!canLeave()){if(busy)notify('正在保存或上传，请稍候。');return;}dirty=false;pendingOrigin=origin||null;location.hash=`space/${sid}`;}
   function world(){if(!canLeave())return;dirty=false;location.hash='';}
   function frame(){const f=document.createElement('iframe');f.setAttribute('sandbox','');f.referrerPolicy='no-referrer';f.title='空间内容';f.className='sp-reader';return f;}
   async function openRoot(n,create=false){
     try{
       const {space}=await api(`/spaces/root/${encodeURIComponent(n.id)}`);
       if(!canLeave())return;
+      pendingOrigin=Array.isArray(n.position)?n.position:null;
       if(location.hash===`#space/${space.id}`){await route();}else{location.hash=`space/${space.id}`;await route();}
       if(create&&current?.own)showCreate();
     }catch(error){notify(error.message);}
@@ -240,7 +243,8 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     }catch(error){if(generation!==epoch)return;current=null;stage.replaceChildren();const box=node('div',undefined,'sp-loading');box.append(node('h2','暂时无法进入'),node('p',error.message),button('重试',route),button('返回星海',world),button('账号登录',()=>login()));stage.append(box);}
   }
   function renderGalaxy(space){
-    stage.className='sp-galaxy';enterMap(spaceNodes(space.children),space.id);
+    const stars=spaceNodes(space.children),origin=pendingOrigin;pendingOrigin=null;
+    stage.className='sp-galaxy';enterMap(stars,space.id,origin);
     const info=node('aside',undefined,'sp-galaxy-info');info.setAttribute('aria-labelledby','spGalaxyTitle');
     info.append(node('div','当前星系','panel-eyebrow'));
     const heading=node('div',undefined,'sp-galaxy-heading'),orb=node('span','✧','person-avatar'),title=node('h1',space.title);orb.setAttribute('aria-hidden','true');title.id='spGalaxyTitle';heading.append(orb,title);info.append(heading);
@@ -251,7 +255,7 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     const section=node('div','当前层空间','minor-heading');section.append(node('small',`${space.children.length} 处`));info.append(section);
     const list=node('nav',undefined,'sp-space-list');list.setAttribute('aria-label','当前层子空间');
     for(const child of space.children){
-      const t=SPACE_TYPES[child.kind],chip=button('',()=>go(child.id),'sp-space-chip'),copy=node('span',undefined,'sp-chip-copy'),arrow=node('span','↗','sp-chip-arrow');
+      const t=SPACE_TYPES[child.kind],chip=button('',()=>go(child.id,stars.find(s=>s.id===child.id)?.position),'sp-space-chip'),copy=node('span',undefined,'sp-chip-copy'),arrow=node('span','↗','sp-chip-arrow');
       chip.title=child.title;arrow.setAttribute('aria-hidden','true');copy.append(node('strong',child.title),node('small',child.description||`${t?.name||'空间'} · ${child.visibility==='private'?'私有':'公开'}`));
       chip.append(node('span',t?.icon||'▧','sp-chip-icon'),copy,arrow);list.append(chip);
     }

@@ -1,5 +1,6 @@
 import * as THREE from './vendor/three.module.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
+import { DIVE_DISTANCE, divePlan, easeInCubic, easeOutCubic } from './view-state.js';
 
 const TAU = Math.PI * 2;
 const VOID = 0x050810;
@@ -150,7 +151,7 @@ function disposeGroup(group) {
 }
 
 /** An intentionally buildless, self-contained perspective star map. */
-export function createUniverse(container, { nodes = [], clusters = [], onSelect = () => {}, onHover = () => {} } = {}) {
+export function createUniverse(container, { nodes = [], clusters = [], onSelect = () => {}, onHover = () => {}, veil = null } = {}) {
   const scene = new THREE.Scene();
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
   renderer.setClearColor(VOID, 1);
@@ -183,6 +184,12 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
   controls.autoRotateSpeed = 0.12;
   controls.enablePan = true;
   controls.update();
+
+  // The light wash that hides the frame where one constellation is replaced by
+  // another. It lives outside the canvas so it never gets picked or blurred.
+  function setVeil(value) {
+    if (veil && veil.style) veil.style.opacity = String(clamp(value, 0, 1));
+  }
 
   const maps = { halo: texture('halo'), core: texture('core'), spike: texture('spike'), mist: texture('mist') };
   const environment = new THREE.Group();
@@ -404,16 +411,40 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     else selection.visible = false;
   }
 
-  function animateCamera(target, position, duration = 1250) {
+  // A camera move can also carry a lens change (the dive narrows the field of
+  // view) and the veil. Callers pass a duration in ms or an options object.
+  function animateCamera(target, position, options = {}) {
+    const config = typeof options === 'number' ? { duration: options } : options;
+    const duration = config.duration ?? 1250;
+    const ease = config.ease || ((t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2));
+    const toFov = config.fov ?? camera.fov;
+    const fromVeil = config.fromVeil ?? null;
+    const toVeil = config.toVeil ?? null;
     controls.update();
     if (reducedMotion) {
       controls.target.copy(target);
       camera.position.copy(position);
-      controls.update();
+      camera.fov = 43;
+      camera.updateProjectionMatrix();
+      if (toVeil !== null) setVeil(toVeil);
       animation = null;
+      config.onDone?.();
       return;
     }
-    animation = { start: performance.now(), duration, fromTarget: controls.target.clone(), target: target.clone(), fromPosition: camera.position.clone(), position: position.clone() };
+    animation = {
+      start: performance.now(),
+      duration,
+      ease,
+      fromTarget: controls.target.clone(),
+      target: target.clone(),
+      fromPosition: camera.position.clone(),
+      position: position.clone(),
+      fromFov: camera.fov,
+      toFov,
+      fromVeil,
+      toVeil,
+      onDone: config.onDone || null,
+    };
   }
 
   function markSelected(id) {
@@ -446,6 +477,63 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
   function reset() {
     markSelected(null);
     animateCamera(overviewTarget, overviewPosition, 1500);
+  }
+
+  // World map <-> one constellation. Falls into the clicked star, swaps the
+  // scene at the closest frame behind the veil, then unfolds the new one.
+  // swap() must be synchronous: setNodes rebuilds the whole constellation.
+  function transition({ dive = null, swap, destination = null, plan = null } = {}) {
+    const hasOrigin = Array.isArray(dive) && dive.length === 3;
+    const config = plan || divePlan({ hasOrigin, reducedMotion });
+    animation = null;
+    const applyDestination = () => {
+      if (destination) {
+        controls.target.fromArray(destination.target);
+        camera.position.fromArray(destination.position);
+      } else {
+        controls.target.copy(overviewTarget);
+        camera.position.copy(overviewPosition);
+      }
+      controls.update();
+    };
+    if (config.instant) {
+      swap();
+      applyDestination();
+      camera.fov = 43;
+      camera.updateProjectionMatrix();
+      setVeil(0);
+      return;
+    }
+    const target = hasOrigin ? vector(dive) : controls.target.clone();
+    const direction = camera.position.clone().sub(controls.target);
+    if (direction.lengthSq() < 1e-6) direction.set(0, 0, 1);
+    direction.normalize();
+    const position = hasOrigin ? target.clone().add(direction.clone().multiplyScalar(DIVE_DISTANCE)) : camera.position.clone();
+    animateCamera(target, position, {
+      duration: config.diveMs,
+      ease: easeInCubic,
+      fov: config.fov,
+      fromVeil: 0,
+      toVeil: config.veil,
+      onDone: () => {
+        swap();
+        const emergeTarget = destination ? vector(destination.target) : overviewTarget.clone();
+        const emergePosition = destination ? vector(destination.position) : overviewPosition.clone();
+        animateCamera(emergeTarget, emergePosition, {
+          duration: config.emergeMs,
+          ease: easeOutCubic,
+          fov: 43,
+          fromVeil: config.veil,
+          toVeil: 0,
+        });
+      },
+    });
+  }
+
+  // A stored map view (returning to the world map) deserves the same courtesy.
+  function flyTo(view, duration = 900) {
+    if (!view) { reset(); return; }
+    animateCamera(vector(view.target), vector(view.position), { duration, ease: easeOutCubic });
   }
 
   function project(position) {
@@ -578,11 +666,22 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     lastTime = now;
     if (!reducedMotion) elapsed += delta;
     if (animation) {
-      const t = clamp((now - animation.start) / animation.duration, 0, 1);
-      const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      const t = clamp((now - animation.start) / Math.max(animation.duration, 1), 0, 1);
+      const eased = animation.ease(t);
       controls.target.lerpVectors(animation.fromTarget, animation.target, eased);
       camera.position.lerpVectors(animation.fromPosition, animation.position, eased);
-      if (t === 1) animation = null;
+      if (animation.toFov !== animation.fromFov) {
+        camera.fov = animation.fromFov + (animation.toFov - animation.fromFov) * eased;
+        camera.updateProjectionMatrix();
+      }
+      if (animation.fromVeil !== null) {
+        setVeil(animation.fromVeil + (animation.toVeil - animation.fromVeil) * eased);
+      }
+      if (t === 1) {
+        const done = animation.onDone;
+        animation = null;
+        if (done) done();
+      }
     }
     controls.autoRotate = autoRotateRequested && !reducedMotion && !animation;
     controls.update(delta);
@@ -618,6 +717,9 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     if (reducedMotion && animation) {
       controls.target.copy(animation.target);
       camera.position.copy(animation.position);
+      camera.fov = 43;
+      camera.updateProjectionMatrix();
+      setVeil(0);
       animation = null;
     }
   }
@@ -638,6 +740,8 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     },
     focusNode,
     focusCluster,
+    transition,
+    flyTo,
     reset,
     setAutoRotate(value) { autoRotateRequested = Boolean(value); },
     zoom(delta) {

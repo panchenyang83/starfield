@@ -23,6 +23,10 @@ BACKUP_TIMER = DEPLOY / "starfield-backup.timer"
 MAINTAIN_SERVICE = DEPLOY / "starfield-maintain.service"
 MAINTAIN_TIMER = DEPLOY / "starfield-maintain.timer"
 REDIS_UNIT = DEPLOY / "redis-starfield.service"
+UPTIME_SERVICE = DEPLOY / "starfield-uptime.service"
+UPTIME_TIMER = DEPLOY / "starfield-uptime.timer"
+UPTIME_SCRIPT = DEPLOY / "uptime_check.sh"
+BACKUP_SCRIPT = DEPLOY / "backup.sh"
 REDIS_CONF = DEPLOY / "redis-starfield.conf"
 NGINX_HTTP = DEPLOY / "nginx-http.conf"
 NGINX_API = DEPLOY / "nginx-api.conf"
@@ -181,6 +185,42 @@ class DeployUnitTests(unittest.TestCase):
         self.assertIn("OnCalendar=weekly", timer)
         self.assertIn("Persistent=true", timer)
 
+    def test_the_health_probe_runs_every_minute_against_the_api(self):
+        service = text(UPTIME_SERVICE)
+        self.assertIn("ExecStart=/opt/starfield/current/deploy/uptime_check.sh", service)
+        self.assertIn("Environment=STARFIELD_HEALTH_URL=http://127.0.0.1:8091/api/health",
+                      service)
+        self.assertIn("User=starfield", service)
+        # The probe only needs loopback; nothing else may be reachable.
+        self.assertIn("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", service)
+        self.assertIn("ProtectSystem=strict", service)
+        timer = text(UPTIME_TIMER)
+        self.assertIn("OnCalendar=*-*-* *:*:00", timer)
+        self.assertIn("Unit=starfield-uptime.service", timer)
+        self.assertIn("WantedBy=timers.target", timer)
+        # The failure hook is optional and documented, not hard-coded.
+        self.assertIn("STARFIELD_UPTIME_HOOK", text(UPTIME_SCRIPT))
+
+    def test_the_backup_script_can_verify_and_copy_off_host(self):
+        body = text(BACKUP_SCRIPT)
+        self.assertIn("--verify", body)
+        self.assertIn("STARFIELD_BACKUP_REMOTE", body)
+        self.assertIn("rclone copy", body)
+        self.assertIn("rsync -a", body)
+        self.assertIn("database_sha256", body)
+        # A manifest older than the copy it describes must not be trusted.
+        self.assertIn("integrity_check", body)
+
+    def test_installer_installs_and_starts_the_health_probe(self):
+        body = text(INSTALL)
+        self.assertIn("starfield-uptime.service", body)
+        self.assertIn("starfield-uptime.timer", body)
+        self.assertIn("systemctl enable --now", body)
+        enabled = [line for line in body.splitlines()
+                   if "systemctl enable --now" in line]
+        self.assertTrue(any("starfield-uptime.timer" in line for line in enabled),
+                        enabled)
+
     def test_nginx_limits_requests_before_django_sees_them(self):
         http = text(NGINX_HTTP)
         self.assertIn("limit_req_zone $binary_remote_addr zone=starfield_api", http)
@@ -226,14 +266,14 @@ class DeployUnitTests(unittest.TestCase):
         # The sandbox can block spawning the shell itself; that is an
         # environment limit, not a broken script (CI runs this for real).
         try:
-            probe = subprocess.run(["bash", "-n", str(DEPLOY / "backup.sh")],
+            probe = subprocess.run(["bash", "-n", str(BACKUP_SCRIPT)],
                                    stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, timeout=60)
         except (PermissionError, OSError) as error:
             self.skipTest("cannot spawn bash here: %s" % (error,))
         if probe.returncode not in (0, 2):
             self.skipTest("bash is not usable here")
-        for script in (INSTALL, INSTALL_LEGACY, SWITCH, DEPLOY / "backup.sh"):
+        for script in (INSTALL, INSTALL_LEGACY, SWITCH, BACKUP_SCRIPT, UPTIME_SCRIPT):
             with self.subTest(script=script.name):
                 result = subprocess.run(["bash", "-n", str(script)],
                                         stdout=subprocess.DEVNULL,
