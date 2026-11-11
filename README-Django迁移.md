@@ -29,6 +29,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 11 | `feature/readyz` | `GET /api/readyz` 就绪探针（库可写 + 迁移/磁盘/上传目录/Redis）；回滚脚本、一页运维手册、静态站安全头、journald 上限 | 已提交 PR |
 | 12 | `feature/nginx-hardening` | nginx 版本基线与 CVE 体检（`starfield-nginx-doctor`）、关会话票据的 TLS 片段、安装脚本装并在装完体检、运维手册的补丁与回滚流程 | 已提交 PR（#19） |
 | 13 | `feature/abuse` | 边缘抗滥用：四档限流（api / auth / expensive / static）、慢速请求超时、扫描器与敏感路径 404、方法白名单、robots.txt、爬虫 1r/s、下载限速；超限从 503 改 429（前端会退避重试） | 已提交 PR（#20） |
+| 14 | `feature/abuse-quota` | 应用层配额（search 40/min、gallery 120/min，只在 Redis 可用时计数）+ fail2ban 两个 jail（429 洪泛、401 撞库）+ Cloudflare realip 文档与「被打的时候」运维小节 | 已提交 PR（#21） |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -90,7 +91,9 @@ deploy/uptime_check.sh                       健康探针（每分钟，失败�
 deploy/starfield-uptime.{service,timer}     探针 timer
 deploy/redis-starfield.{service,conf}      独立 Redis 实例（127.0.0.1:6380，带密码）
 deploy/journald-starfield.conf            journal 上限与速率（访问日志不丢事故行）
-deploy/RUNBOOK.md                         一页运维手册：体检、症状处置、恢复、回滚
+deploy/fail2ban/filter.d/starfield-*.conf  429 洪泛与 401 撞库的匹配规则
+deploy/fail2ban/jail.d/starfield.conf      两个 jail 的阈值与封禁时长（只封 http/https）
+deploy/nginx-realip.conf                  Cloudflare 回源的真实 IP 片段（仅文档，未启用）deploy/RUNBOOK.md                         一页运维手册：体检、症状处置、恢复、回滚
 backend/                         旧实现，阶段 3 之后仍可用于回滚
 ```
 
@@ -556,6 +559,8 @@ Django 只提供 `/api`。把 SPA 改成 Django 模板会丢掉离线可用、�
 
     # 在发布目录（含 manage.py 的检出）里执行
     sudo deploy/install_django.sh --with-redis
+    # 想过限就自动封 IP，再加一个开关（见 2d）
+    sudo deploy/install_django.sh --with-redis --with-fail2ban
     # 不想装 Redis 也可以：并发闸门会退化为每个 worker 独立计数
     sudo deploy/install_django.sh
 
@@ -567,8 +572,9 @@ Django 只提供 `/api`。把 SPA 改成 Django 模板会丢掉离线可用、�
 unit/timer 装进 `/etc/systemd/system` 并启用三个 timer；把六个 Nginx 片段复制到
 `/etc/nginx/snippets/`，把 `journald-starfield.conf` 放进
 `/etc/systemd/journald.conf.d/`（日志上限），把体检脚本装到
-`/usr/local/sbin/starfield-nginx-doctor` 并当场跑一次（有告警不中断安装），**不修改**
-`nginx.conf`，最后打印需要手工 include 的四行。
+`/usr/local/sbin/starfield-nginx-doctor` 并当场跑一次（有告警不中断安装）；
+`--with-fail2ban` 时再装 fail2ban 与两个 jail；**不修改** `nginx.conf`，
+最后打印需要手工 include 的五条与手工步骤。
 
 ### 2. Nginx
 
@@ -657,6 +663,38 @@ njs、`aio on`、HTTP/3）我们的配置本来就不满足，只有 **CVE-2026-
 **体检**：`starfield-nginx-doctor` 会核对四档 zone 是否齐全、`limit_req_status 429`、
 `client_header_timeout`、`/robots.txt` 的 location 与 `wp-admin` 拦截，缺任何一项都
 给 WARN（不影响安装，但会出现在安装输出的末尾）。
+### 2d. 应用层配额与自动封禁
+
+nginx 的四档 zone 是「每秒」粒度，对搜索和作品流这种读放大重的端点还不够：
+一个爬虫完全可以在 burst 30 里把递归 CTE 打满。所以这两个端点在应用层另有一层
+「每分钟」配额，**只在 Redis 可用时生效**：
+
+| 端点 | 配额 | 键 |
+| --- | --- | --- |
+| `GET /api/search` | 40 次 / 分钟 / IP | `starfield:rl:<sha256("search:ip:" + ip)>` |
+| `GET /api/gallery` | 120 次 / 分钟 / IP | `starfield:rl:<sha256("gallery:ip:" + ip)>` |
+
+为什么不在 Redis 故障时退回 SQLite：`rate_limits` 表在「每个读取请求都写一行」的场景下
+会造成写放大，读写都挤在同一个 SQLite 上，等于把读攻击变成写攻击。拿不到 Redis 就
+不计数，把这一层交给 nginx 的 `starfield_expensive` zone（它不依赖 Redis）。
+写端点（注册/登录/改密/保存）仍然保留原来的 SQLite 回退，因为它们本来就要写库。
+
+**自动封禁**（可选，`--with-fail2ban`）读的是 nginx access log，所以边缘直接 429 的
+请求也能被算进去：
+
+| jail | 触发 | 阈值 | 封禁 |
+| --- | --- | --- | --- |
+| `starfield-ratelimit` | access log 里状态 429 | 10 分钟内 20 次 | 30 分钟 |
+| `starfield-auth` | `POST /api/auth/{login,password,register}` 返回 401 | 10 分钟内 5 次 | 4 小时 |
+
+`action` 只作用于 `http,https` 端口，所以封禁不可能把人挡在 SSH 外面；`ignoreip` 默认
+放过回环。403（Origin / CSRF）故意不匹配：一个陈旧标签页就能产生几条，封它是自伤。
+手工解封与临时调 zone 的步骤写在 `deploy/RUNBOOK.md` 第 9 节「被打的时候」。
+
+**Cloudflare**：`deploy/nginx-realip.conf` 是现成的 `set_real_ip_from` + `real_ip_header
+CF-Connecting-IP` 片段，包含官方 15 个 v4 / 7 个 v6 网段。它**没有**被安装脚本安装、
+也没有被任何片段 include —— 域名还没走 CDN 时 include 它只会让 nginx 信任一批用不到的
+网段。启用步骤写在文件头。
 ### 3. 容量
 
 `starfield/gunicorn_conf.py` 从机器推导，也能用环境变量钉死：
@@ -764,12 +802,17 @@ starfield-maintain.timer`。
   速率、六条慢速超时、两段 UA `map`、`search`/`gallery`/`auth`/`files` 四个 location 各
   挂自己的 zone、`include starfield-api-upstream.conf` 恰好 5 处、429 而非 503、下载限速
   与 `proxy_max_temp_file_size 0`、扫描器正则存在且带 `return 404` 的 location 行里没有
-  `/vendor`、`robots.txt` 的 `Disallow` 清单、静态站 `open_file_cache`/`sendfile`。
-  体检脚本本身在 CI 上用假 `nginx` 跑行为用例：未打补丁的版本要求补丁、打补丁的机器
+  `/vendor`、`robots.txt` 的 `Disallow` 清单、静态站 `open_file_cache`/`sendfile`；
+  fail2ban 两个 filter 的 429 / 401 正则（403 不匹配）、jail 的阈值与 `port="http,https"`、
+  安装脚本的 `--with-fail2ban` 分支、`nginx-realip.conf` 存在但没有任何片段自动 include 它。  体检脚本本身在 CI 上用假 `nginx` 跑行为用例：未打补丁的版本要求补丁、打补丁的机器
   全 PASS、`--strict` 直接失败、mTLS + 默认票据判为失败、缺抗滥用片段时给 WARN、
   没装 nginx 时 SKIP 并退出 0。
 - `tests/retry.test.mjs`：前端退避语义——429 的 `Retry-After` 被读进 `AccountError.retryAfter`、
   缺头时为 0、`spaces.js` 的 `api()` 对 503 与 429 都重试且等待上限 5 秒。
+- `tests/test_abuse_limits.py`：读端点配额（`fakeredis` 进程内）：搜索按 IP 计数、
+  第 41 次 429 且拒绝前不自增、`Retry-After` 落在 1..60、gallery 有独立且更高的桶、
+  `X-Real-IP` 分桶、Redis 不可用时 45 次搜索全 200 且 `rate_limits` 表 0 行（不把读
+  攻击变成写攻击）、Redis 故障时端点仍可用。
 - `tests/test_readyz.py`：健康时 200 且带 `detail`；带 `X-Forwarded-For` 时不给 `detail`；
   未应用迁移、磁盘不足、库文件缺失 → 503 `down`；另一个连接持有写锁 → `busy` 但仍 200；
   Redis 连不上、上传目录不可写 → `degraded`；`/api/health` 不跟着变重；`/api/readyz/` 是 404。

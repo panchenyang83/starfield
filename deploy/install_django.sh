@@ -8,10 +8,11 @@
 # automatic rollback -- and it never edits /etc/nginx/nginx.conf.
 #
 # Usage (as root, from the release directory):
-#   deploy/install_django.sh [--with-redis] [--yes]
+#   deploy/install_django.sh [--with-redis] [--with-fail2ban] [--yes]
 #
-# --with-redis  install redis-server and run a private instance on 6380
-# --yes         do not ask for confirmation
+# --with-redis      install redis-server and run a private instance on 6380
+# --with-fail2ban    ban clients that flood 429s or guess passwords
+# --yes              do not ask for confirmation
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -22,12 +23,14 @@ BACKUPS=/var/backups/starfield
 ENV_FILE=/etc/starfield/starfield.env
 
 WITH_REDIS=0
+WITH_FAIL2BAN=0
 ASSUME_YES=0
 for arg in "$@"; do
     case $arg in
         --with-redis) WITH_REDIS=1 ;;
+        --with-fail2ban) WITH_FAIL2BAN=1 ;;
         --yes|-y) ASSUME_YES=1 ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -141,8 +144,31 @@ if ! /usr/local/sbin/starfield-nginx-doctor; then
     echo 'nginx 体检有需要确认的项；处置见 deploy/RUNBOOK.md 的「nginx 版本基线与 CVE 响应」。'
 fi
 
-# --- journald cap ------------------------------------------------------
-# The access log is one line per request; without a cap it can fill the data
+# --- fail2ban ----------------------------------------------------------
+# Optional: the edge answers 429 long before Django sees the request, so a
+# ban has to be driven from the nginx access log.  The jails only touch
+# http/https, so a ban can never lock you out of SSH.
+if [ "$WITH_FAIL2BAN" = 1 ]; then
+    if ! command -v fail2ban-client >/dev/null 2>&1; then
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fail2ban
+    fi
+    install -d -m 0755 /etc/fail2ban/filter.d /etc/fail2ban/jail.d
+    install -m 0644 "$ROOT/deploy/fail2ban/filter.d/starfield-ratelimit.conf" \
+        /etc/fail2ban/filter.d/starfield-ratelimit.conf
+    install -m 0644 "$ROOT/deploy/fail2ban/filter.d/starfield-auth.conf" \
+        /etc/fail2ban/filter.d/starfield-auth.conf
+    install -m 0644 "$ROOT/deploy/fail2ban/jail.d/starfield.conf" \
+        /etc/fail2ban/jail.d/starfield.conf
+    # logpath points at the distribution default; if the site writes elsewhere,
+    # edit /etc/fail2ban/jail.d/starfield.conf (RUNBOOK, section 9).
+    systemctl enable --now fail2ban || echo 'fail2ban 已安装但未能启动；请检查 /etc/fail2ban/jail.d/starfield.conf 的 logpath'
+    echo "fail2ban: jails starfield-ratelimit (429 flood) and starfield-auth (401 guessing)"
+else
+    echo "fail2ban: not installed (pass --with-fail2ban to ban floods and guessing)"
+fi
+
+# --- journald cap ------------------------------------------------------# The access log is one line per request; without a cap it can fill the data
 # disk, which is the resource the readiness probe also watches.
 install -d -m 0755 /etc/systemd/journald.conf.d
 install -m 0644 "$ROOT/deploy/journald-starfield.conf" /etc/systemd/journald.conf.d/starfield.conf
@@ -165,4 +191,5 @@ installed.  Remaining manual steps:
 3. sudo starfield-nginx-doctor   (version baseline + the 2026-10 nginx CVEs)
 4. deploy/switch_to_django.sh   (backup, stop the old unit, start the new one)
 5. deploy/rollback_to_legacy.sh if you ever need to go back (see deploy/RUNBOOK.md)
+6. fail2ban-client status starfield-ratelimit   (only with --with-fail2ban)
 DONE

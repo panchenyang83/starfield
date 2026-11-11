@@ -26,8 +26,8 @@ from . import search as search_service
 from . import service
 from . import spaces as spaces_service
 from .http import (AUTH_BODY, MAX_BODY, SITE, bearer, duplicates, error_response,
-                   json_response, limit, read_body, require_session, session_body,
-                   session_cookie)
+                   json_response, limit, limit_read, read_body, require_session,
+                   session_body, session_cookie)
 from .security import APIError, hash_password, password, username, verify_password
 
 from starfield import gate
@@ -372,11 +372,13 @@ def api(request, path=""):
             if target == "gallery":
                 # The content side of the community: newest public works,
                 # no session, no map.  Bounded by limit (1-20).
+                limit_read(request, "gallery")
                 return json_response(200, gallery_service.recent(request.GET.get("kind"),
                                                                  request.GET.get("limit")))
             if target == "search":
                 # Public, read-only and bounded: the same envelope as every
                 # other /api route, with no session required.
+                limit_read(request, "search")
                 return json_response(200, search_service.find(request.GET.get("q")))
             if target == "session":
                 return session(request)

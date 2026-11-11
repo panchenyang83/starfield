@@ -39,8 +39,12 @@ NGINX_STATIC = DEPLOY / "nginx-static.conf"
 NGINX_TLS = DEPLOY / "nginx-tls.conf"
 NGINX_DOCTOR = DEPLOY / "nginx-doctor.sh"
 JOURNALD = DEPLOY / "journald-starfield.conf"
+FAIL2BAN = DEPLOY / "fail2ban"
+FAIL2BAN_RATELIMIT = FAIL2BAN / "filter.d" / "starfield-ratelimit.conf"
+FAIL2BAN_AUTH = FAIL2BAN / "filter.d" / "starfield-auth.conf"
+FAIL2BAN_JAIL = FAIL2BAN / "jail.d" / "starfield.conf"
+REALIP = DEPLOY / "nginx-realip.conf"
 GUNICORN = ROOT / "starfield" / "gunicorn_conf.py"
-
 
 def text(path):
     return path.read_text(encoding="utf-8")
@@ -354,10 +358,59 @@ class DeployUnitTests(unittest.TestCase):
                        "journalctl -u starfield-django", "X-Request-Id",
                        "starfield:gate:", "503 code=busy", "503 code=storage",
                        "systemctl list-timers", "starfield-nginx-doctor",
-                       "1.30.6", "CVE-2026-97629"):
+                       "1.30.6", "CVE-2026-97629",
+                       "fail2ban-client", " 429 ", "/api/auth/login"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, body)
 
+    def test_fail2ban_bans_floods_and_password_guessing(self):
+        # The edge answers 429 long before Django sees the request, so the ban
+        # has to read the nginx access log; the app login answers 401.
+        flooding = text(FAIL2BAN_RATELIMIT)
+        self.assertIn("failregex", flooding)
+        self.assertIn("429", flooding)
+        self.assertIn("<HOST>", flooding)
+        guessing = text(FAIL2BAN_AUTH)
+        self.assertIn("401", guessing)
+        self.assertIn("/api/auth/", guessing)
+        # 403 (stale CSRF / origin) must not ban: that would be self-inflicted.
+        rules = [line for line in guessing.splitlines()
+                 if line.startswith("failregex") or line.startswith("ignoreregex")]
+        self.assertTrue(rules)
+        self.assertNotIn("403", "\n".join(rules))
+        jail = text(FAIL2BAN_JAIL)
+        for needle in ("[starfield-ratelimit]", "[starfield-auth]",
+                       "maxretry = 20", "maxretry = 5", "bantime = 30m",
+                       "bantime = 4h", "iptables-multiport", "ignoreip",
+                       "logpath = /var/log/nginx/access.log"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, jail)
+        # A ban must never touch SSH: the action is limited to http/https.
+        self.assertIn('port="http,https"', jail)
+        self.assertNotIn("ssh", jail)
+
+    def test_installer_can_install_fail2ban(self):
+        body = text(INSTALL)
+        self.assertIn("--with-fail2ban", body)
+        self.assertIn("/etc/fail2ban/filter.d/starfield-ratelimit.conf", body)
+        self.assertIn("/etc/fail2ban/filter.d/starfield-auth.conf", body)
+        self.assertIn("/etc/fail2ban/jail.d/starfield.conf", body)
+        self.assertIn("fail2ban-client status starfield-ratelimit", body)
+        # Optional: a box without fail2ban must still install.
+        self.assertIn("WITH_FAIL2BAN=0", body)
+        self.assertIn("command -v fail2ban-client", body)
+
+    def test_the_realip_fragment_stays_documentation_until_cloudflare(self):
+        body = text(REALIP)
+        self.assertIn("set_real_ip_from", body)
+        self.assertIn("real_ip_header CF-Connecting-IP", body)
+        # It rewrites the address the zones key on; it must never proxy.
+        self.assertNotIn("proxy_pass", body)
+        self.assertIn("OPTIONAL", body)
+        # Nothing may include it automatically.
+        for path in (INSTALL, NGINX_HTTP, NGINX_API, NGINX_STATIC):
+            with self.subTest(path=path.name):
+                self.assertNotIn("nginx-realip.conf", text(path))
     def test_the_static_site_carries_its_own_security_headers(self):
         body = text(NGINX_STATIC)
         self.assertIn("location /", body)

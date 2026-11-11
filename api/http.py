@@ -13,6 +13,7 @@ import re
 
 from django.http import HttpResponse
 
+from . import limits as limiter
 from .security import APIError, SESSION_SECONDS, TOKEN, csrf_token, token_hash
 from .service import apply_rate_limit, current_user, session_state
 
@@ -88,6 +89,30 @@ def real_ip(request):
         return str(ipaddress.ip_address(forwarded)) if forwarded else str(peer)
     except ValueError:
         return str(peer)
+
+
+# Read-only endpoints with a real per-request cost.  Identities follow the same
+# "<action>:ip:<address>" shape the SQLite table stores.
+READ_POLICIES = {
+    "search": ("search:ip:", 40, 60),
+    "gallery": ("gallery:ip:", 120, 60),
+}
+
+
+def limit_read(request, action):
+    """Per-IP quota for search and the works feed, only when Redis answers.
+
+    A search runs a recursive CTE plus LIKE, and every gallery row truncates a
+    preview, so a crawler that stays inside the nginx burst can still saturate
+    the database.  Counting these in Redis is cheap; counting them in SQLite
+    would write a row per request, i.e. turn a crawl into a write storm on the
+    very table we are protecting.  Without Redis they stay limited by nginx
+    (the starfield_expensive zone) instead of silently degrading.
+    """
+    if not limiter.available():
+        return
+    prefix, maximum, window = READ_POLICIES[action]
+    limiter.enforce([(prefix + real_ip(request), maximum, window)])
 
 
 def limit(request, action, name=None):
