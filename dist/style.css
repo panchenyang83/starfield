@@ -33,6 +33,18 @@
 .star-list-heading h2{margin:0;font-family:"Noto Serif SC","SimSun",serif;font-size:20px;font-weight:500;letter-spacing:2px}
 .star-list-heading p{margin:6px 0 0;color:var(--muted);font-size:11px}
 .star-list-body{display:flex;flex-direction:column;gap:2px}
+.star-list-tools{display:flex;align-items:center;gap:10px}
+.list-scope{display:flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.list-scope .control{border:0;border-radius:0;background:transparent}
+.list-scope .control+.control{border-left:1px solid var(--border)}
+.list-scope .control.active{background:#1b2942;color:var(--ice)}
+.recent-strip{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid #aec9fc22;border-radius:9px;background:#0f172799}
+.recent-title{margin:0;font-size:11px;letter-spacing:2px;color:var(--muted);font-weight:400}
+.recent-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:4px}
+.recent-card{padding:8px}
+.recent-card .star-card-bio{font-size:10px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.search-spaces{display:flex;flex-direction:column}
+.search-group-label{padding:8px 10px 4px;font-size:10px;color:var(--muted);letter-spacing:1px}
 .star-card-row{display:block}
 .star-card{display:grid;grid-template-columns:1fr auto;grid-template-areas:"head meta" "bio meta";column-gap:18px;row-gap:6px;width:100%;text-align:left;padding:14px 12px;border-radius:7px;border:1px solid transparent}
 .star-card:hover{background:#131c2eaa;border-color:#aec9fc33}
@@ -57,7 +69,17 @@ body.list-view #universe,body.list-view .vignette,body.list-view .map-caption,bo
   .view-toggle{height:44px;padding:0 10px}
   .view-toggle-text{font-size:13px}
   .star-list{left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));top:calc(136px + env(safe-area-inset-top));bottom:calc(92px + env(safe-area-inset-bottom));padding:16px 14px;border-radius:9px}
-  .star-list-head{align-items:flex-start}
+  .star-list-head{align-items:flex-start;flex-wrap:wrap}
+  .star-list-tools{width:100%;justify-content:space-between}
+  .recent-cards{grid-template-columns:1fr}
   .star-card{grid-template-columns:1fr;grid-template-areas:"head" "bio" "meta";row-gap:8px;padding:12px 8px}
   .star-card-meta{max-width:100%;justify-content:flex-start}
 }
+
+/* “我的坐标”: the signed-in reader's own constellation, pinned above the list. */
+.my-seat{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:10px 0 2px;padding:10px 14px;border:1px solid rgba(190,214,255,.14);border-radius:14px;background:rgba(18,28,48,.55)}
+.my-seat-line{margin:0;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.my-seat-name{font-size:13px;letter-spacing:.08em;color:var(--ice,#dfe9ff)}
+.my-seat-meta{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted,#9aa8c2)}
+.my-seat-actions{display:flex;gap:8px}
+@media (max-width:700px){.my-seat{flex-direction:column;align-items:flex-start}.my-seat-actions{width:100%}.my-seat-actions .control{flex:1 1 0;min-height:44px}}

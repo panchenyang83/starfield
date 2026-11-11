@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   VIEW_KEY, DRAFT_KEY, DRAFT_HTML_LIMIT,
-  normalizeView, viewControls, listSummary, cardLabel,
+  normalizeView, parseStoredView, urlView, preferredView, viewControls, listSummary, scopeSummary, cardLabel, mySeat,
   draftPayload, draftIsEmpty, readDraft, draftNotice,
 } from '../dist/view-state.js';
 
@@ -87,4 +87,33 @@ test('the restore notice explains a dropped HTML file', () => {
   assert.match(draftNotice({htmlDropped:true}), /HTML 文件较大/);
   assert.match(draftNotice(), /已恢复/);
   assert.equal(DRAFT_KEY, 'xingyu.draft.v1');
+});
+
+test('a first visit opens the list, a chosen view and a ?view= link win', () => {
+  assert.deepEqual(preferredView({stored:null, signedIn:false, search:''}), {view:'list', explicit:false});
+  assert.deepEqual(preferredView({stored:null, signedIn:true, search:''}), {view:'map', explicit:false});
+  assert.deepEqual(preferredView({stored:'list', signedIn:true, search:''}), {view:'list', explicit:true});
+  assert.deepEqual(preferredView({stored:null, signedIn:false, search:'?view=map'}), {view:'map', explicit:true});
+  assert.deepEqual(preferredView({stored:'map', signedIn:false, search:'?view=list'}), {view:'list', explicit:true});
+  assert.equal(parseStoredView(null), null);
+  assert.equal(parseStoredView('grid'), null);
+  assert.equal(parseStoredView('map'), 'map');
+  assert.equal(urlView('?view=list'), 'list');
+  assert.equal(urlView('?a=1&view=MAP'), 'map');
+  assert.equal(urlView('?view=grid'), null);
+  assert.equal(urlView(''), null);
+});
+
+test('the scope summary names whose galaxies are on screen', () => {
+  assert.equal(scopeSummary({scope:'all', count:4}), '4 个星系');
+  assert.equal(scopeSummary({scope:'mine', count:1, clusterName:'数学', query:'几何'}), '1 个我的星系 · 数学星团 · 搜索「几何」');
+});
+
+test('“我的坐标” is only shown once there is a signed-in constellation', () => {
+  assert.equal(mySeat(null, {id: 'user-1', children: [], tags: []}), null);
+  assert.equal(mySeat({username: 'tester_1'}, null), null);
+  assert.deepEqual(mySeat({username: 'tester_1'}, {id: 'user-1', children: [{}, {}], tags: ['数学']}),
+    {label: '@ tester_1', meta: '2 个空间 · 1 个标签', spaces: 2, tags: 1});
+  assert.deepEqual(mySeat({username: 'tester_1'}, {id: 'user-1', children: []}),
+    {label: '@ tester_1', meta: '0 个空间', spaces: 0, tags: 0});
 });
