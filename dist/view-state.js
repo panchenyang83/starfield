@@ -169,11 +169,16 @@ export function draftNotice(draft = {}) {
 // merely drifted back out of a constellation that had already been replaced.
 // The transition is two segments: accelerate into the star, swap the scene at
 // the closest frame behind a light veil, then ease out of the new one.
-export const DIVE_MS = 620;
+// The fall stops well short of the star on purpose. A star's halo sprite is a
+// few units wide and drawn with additive blending, so at 6.5 units the glow
+// covered the whole viewport and the last frames read as a white flash. Stopping
+// further out keeps the star a large disc instead of the entire screen, and the
+// wash below is weaker for the same reason.
+export const DIVE_MS = 760;
 export const EMERGE_MS = 900;
-export const DIVE_DISTANCE = 6.5;
-export const DIVE_FOV = 34;
-export const DIVE_VEIL = 0.55;
+export const DIVE_DISTANCE = 15;
+export const DIVE_FOV = 40;
+export const DIVE_VEIL = 0.42;
 export const BLINK_MS = 260;
 
 const unit = value => Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
@@ -185,6 +190,14 @@ export function easeInCubic(t) {
 export function easeOutCubic(t) {
   const value = unit(t);
   return 1 - (1 - value) * (1 - value) * (1 - value);
+}
+// The dive used to accelerate the whole way in, so the camera hit the star at
+// full speed and the frame before the swap looked like a flash. Easing both ends
+// makes it land instead of slam. easeInCubic stays exported for the tests that
+// document the old curve and for anyone reusing it elsewhere.
+export function easeInOutCubic(t) {
+  const value = unit(t);
+  return value < 0.5 ? 4 * value * value * value : 1 - Math.pow(-2 * value + 2, 3) / 2;
 }
 
 // No origin means the space was opened by a route (a shared link or a page
@@ -205,7 +218,7 @@ export function diveFrame({ elapsed = 0, plan = {} } = {}) {
   const time = Math.max(0, elapsed);
   if (time < diveMs) {
     const t = diveMs > 0 ? time / diveMs : 1;
-    const eased = easeInCubic(t);
+    const eased = easeInOutCubic(t);
     return { phase: 'dive', t, eased, veil: veil * eased, fov: 43 + (fov - 43) * eased };
   }
   const span = Math.max(emergeMs, 1);
@@ -238,14 +251,16 @@ export function constellationExtent(points = []) {
 
 // How far the camera must sit from the centre of a system for the whole system
 // to fit the screen. The fov is vertical, so a portrait viewport is limited by
-// its width instead.
+// its width instead; `fill` is the share of that short half-axis the system may
+// cover, which is why the distance divides by it. (It used to multiply, which
+// put the outer stars 8% outside the frame.)
 export function systemFraming({ extent = 0, fov = 43, aspect = 1.6, fill = SYSTEM_FILL } = {}) {
   const radius = Math.max(Number(extent) || 0, 4);
   const degrees = Math.min(100, Math.max(10, Number(fov) || 43));
   const lens = Math.tan(degrees * Math.PI / 360);
   const span = lens * Math.min(1, Math.max(0.35, Number(aspect) || 1));
   const share = Math.min(1.4, Math.max(0.4, Number(fill) || SYSTEM_FILL));
-  const distance = radius * share / Math.max(span, 0.05);
+  const distance = radius / Math.max(share * span, 0.05);
   return Math.min(SYSTEM_MAX_DISTANCE, Math.max(SYSTEM_MIN_DISTANCE, Math.round(distance * 10) / 10));
 }
 
@@ -256,5 +271,40 @@ export function revealDistance({ extent = 0, fov = 43, aspect = 1.6 } = {}) {
   const radius = Math.max(Number(extent) || 0, 4);
   const framed = systemFraming({ extent, fov, aspect }) * SYSTEM_REVEAL;
   return Math.round(Math.min(SYSTEM_MAX_DISTANCE, Math.max(radius * 1.2, framed)) * 10) / 10;
+}
+
+// --- keeping a framed system clear of the side panel ----------------------
+// On a wide screen the galaxy panel covers the left edge of the canvas, so a
+// system framed on the screen centre reads as if it sat under the panel. The
+// camera is slid along its own right axis by the share of the viewport the
+// panel takes, which moves the stars into the area the reader can actually see.
+export const PANEL_MAX_BIAS = 0.16;      // never push the system further than this share of half the width
+
+export function panelBias({ width = 1440, panel = 0 } = {}) {
+  const span = Math.max(Number(width) || 0, 1);
+  const hidden = Math.min(Math.max(Number(panel) || 0, 0), span * 0.42);
+  return Math.min(PANEL_MAX_BIAS, hidden / 2 / span);
+}
+
+// The resting camera for one constellation: far enough back for all of it to
+// fit, and slid sideways to clear the panel. A positive offset moves the
+// system towards the right edge of the screen, so apply it on the camera's
+// right axis (cross of world-up and the view direction).
+export function frameSystem({ extent = 0, fov = 43, aspect = 1.6, fill = SYSTEM_FILL, bias = 0 } = {}) {
+  const radius = Math.max(Number(extent) || 0, 4);
+  const degrees = Math.min(100, Math.max(10, Number(fov) || 43));
+  const lens = Math.tan(degrees * Math.PI / 360);
+  const wide = Math.max(0.35, Number(aspect) || 1);
+  const share = Math.min(PANEL_MAX_BIAS, Math.max(0, Number(bias) || 0));
+  let distance = systemFraming({ extent, fov, aspect, fill });
+  if (share) {
+    // The camera is slid sideways by `share` of the full width, so the free half
+    // of the frame has to hold the system plus that shift, with a small margin.
+    const across = Math.max(0.4, 1 - 2 * share - 0.03);
+    const room = radius / Math.max(wide * across * lens, 0.05);
+    distance = Math.round(Math.min(SYSTEM_MAX_DISTANCE, Math.max(distance, room)) * 10) / 10;
+  }
+  const visible = 2 * distance * lens * wide;
+  return { distance, offset: share ? -share * visible : 0 };
 }
 

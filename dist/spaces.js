@@ -263,7 +263,8 @@ export function createSpaceUI({account,notify,demoSpaces,enterMap,leaveMap,legac
     info.append(node('div','当前星系','panel-eyebrow'));
     const heading=node('div',undefined,'sp-galaxy-heading'),orb=node('span','✧','person-avatar'),title=node('h1',space.title);orb.setAttribute('aria-hidden','true');title.id='spGalaxyTitle';heading.append(orb,title);info.append(heading);
     if(space.description)info.append(node('p',space.description,'sp-world-description'));
-    info.append(node('p','拖动旋转 · 滚轮缩放 · 点击星星进入','sp-galaxy-guide'));
+    const touch=matchMedia('(hover: none)').matches;
+    info.append(node('p',touch?'单指拖动旋转 · 双指缩放 · 点星进入':'拖动旋转 · 滚轮缩放 · 点击星星进入','sp-galaxy-guide'));
     if(space.own)info.append(button('＋ 创建子空间',showCreate,'sp-primary'));
     info.append(node('div',undefined,'detail-divider'));
     const section=node('div','当前层空间','minor-heading');section.append(node('small',`${space.children.length} 处`));info.append(section);

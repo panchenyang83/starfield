@@ -32,6 +32,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 14 | `feature/abuse-quota` | 应用层配额（search 40/min、gallery 120/min，只在 Redis 可用时计数）+ fail2ban 两个 jail（429 洪泛、401 撞库）+ Cloudflare realip 文档与「被打的时候」运维小节 | 已提交 PR（#21） |
 | 15 | `feature/runtime-cve` | 运行时 CVE 基线表（Python / Django / pip / Node / PHP / Tomcat / Java / Go / Rust / .NET / LiteLLM / nginx，按 used/dev/unused 标注本项目是否使用）与只读体检脚本，装机时自动跑一次 | 已提交 PR（#22） |
 | 16 | `feature/stability` | 稳定性加固：容量单一来源（闸门槽数与 workers×threads 对齐）、探针不排队、uptime 改探就绪、备份的空间与体积守护、FTS5 trigram 搜索索引（老 SQLite 自动跳过）、缓存 TTL 抖动、下载限速与 `MemoryHigh`、前端重试加抖动 | 已提交 PR |
+| 17 | `feature/ux-mobile` | 入场上手：俯冲方向改为「相机→被点的星」、落点改按新星系自身取景（`frameSystem`/`panelBias`，桌面让出 338px 侧栏）、落地后刚体归零不跳帧、标签阈值随系统尺寸放大；手机端星系页头部压成单行、信息卡改成可收起的底部 sheet、触控目标 44/48/54px；俯冲收敛（停 15 单位、40° 视场、遮罩 0.42、两端缓动，换场景那帧无尺度跳变）与星名亚像素＋迟滞定位 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -570,16 +571,52 @@ Django 只提供 `/api`。把 SPA 改成 Django 模板会丢掉离线可用、�
 进入星系时镜头不再一帧硬切：`dist/view-state.js` 里的纯函数算出时间轴，
 `dist/scene.js` 的 `transition()` 在既有 RAF 里分两段执行——
 
-- 俯冲 620 ms（`easeInCubic`）：镜头沿当前视线冲到目标星位置，FOV 43°→34°，径向光晕
-  遮罩升到 0.55；
-- 在遮罩最亮的那一帧替换场景（`setNodes` + `setFilter` 仍是同步的，但已经看不见），
-  然后缓出 900 ms（`easeOutCubic`）到该星系的记忆视角或总览，光晕归零、FOV 回 43°；
+- 俯冲 760 ms（`easeInOutCubic`，两端都缓）：`approach = 目标星位置 − 相机位置` 归一化后就是
+  这条视线，镜头沿它冲到目标星**近侧** 15（`DIVE_DISTANCE`）处，FOV 43°→40°，径向光晕升
+  到 0.42。早期版本用的是「世界中心→相机」当方向，相机于是绕到星的另一侧，观感像平移到
+  星上；后来停在 6.5、34°、0.55 又太刺眼：光晕贴片宽 4.2–6.3 单位，而 6.5 处 34° 视场只有
+  约 4 单位高，加法混合的光晕铺满整屏，最后几帧就是一片白。停 15、40° 视场高约 10.9 单位，
+  光晕占 38%–58% 高度；
+- 在遮罩最亮的那一帧替换场景（`setNodes` + `setFilter` 仍是同步的，但已经看不见）；
+- 缓出 900 ms（`easeInOutCubic`）**到这颗星系自己的取景位**，而不是世界总览：`frameSystem()`
+  按星座半径算出「整片星系恰好入画」的距离（外圈星不裁切），`panelBias()` 再把系统中心
+  推到侧栏让出后的可视区中心——桌面 `enterMap` 传 `frame:{panel:338}`，手机传 0；
+  起点不再另算：有俯冲时就用俯冲终点（15，和新组同一坐标空间），镜头接着往下落再拉开，
+  所以换场景那一帧没有尺度跳变；只有路线直开（没有起点坐标）时才取 `落点×1.06` 起步；
+- 落地时 `settleFrame()` 把相机、目标点与 content 一起平移回原点（刚体变换，不跳帧）；
 - 没有起点坐标时只闪一段 260 ms 的遮罩；`prefers-reduced-motion: reduce` 时整段跳过
   （CSS 也隐藏遮罩）。
 
+标签阈值也跟着系统尺寸走：`updateLabels()` 用 `labelReach = max(78, framed × 1.15)`，
+所以大星系入场后星名照样可读；`focusNode()` 在星系内最多拉近到 43/48（不再一律 43）。
+星名原来会「一卡一卡」：`translate3d` 的值取整到整像素，星系慢转时每帧跳一格；同时越界与
+遮挡判定每帧硬切换，边界上的名字反复闪现。现在位置写到 0.01px（`subpixel()`），并给可见性
+加了迟滞——已显示的要更窄的遮挡才算被压掉（`slack = -6`、`reach + 8`），未显示的要更大空隙
+才出现（`slack = +6`），`opacity` 过渡 0.22 s。
+`frameSystem` 顺带修了 `systemFraming()` 的旧 bug：它把 `fill` 乘进了距离（应为除），
+外圈星会超出画框约 8%。
+
 没有引入 GSAP 或 canvas 覆盖层：前者要多 vendored 70 KB、且会引入第二个时间源；后者只能
-做装饰层，驱动不了同样的场景替换。`tests/view-state.test.mjs` 对缓动端点、换场景帧、
-遮罩单调性与 reduced-motion 有断言。
+做装饰层，驱动不了同样的场景替换。`tests/view-state.test.mjs`（缓动端点、换场景帧、遮罩
+单调性、`panelBias`/`frameSystem` 的取景与裁切）、`tests/dive.test.mjs`（transition 的
+方向、落点、刚体归零、标签阈值与 app.js 的接线）对这些有断言。
+
+### 手机端：星系页是「单行头部 + 底部 sheet」
+
+≤700px 时 3D 星图必须是主体，所以星系页换了布局（`dist/space-ui.css` 末尾与
+`dist/panels.css` 的断点）：
+
+- 头部压成一行：`flex-wrap:nowrap`、`min-height:0`、面包屑 `order:2` 且省略中间的层级
+  节点（只留末尾当前空间），按钮最小 44×44；
+- 当前星系信息卡从「左上浮动 300px 卡片」改成**贴底 sheet**：`top:auto;bottom:0`、
+  圆角只在顶部、最大高 62dvh、顶部有抓手、`overscroll-behavior:contain`；
+- 收起态（手机默认收起，靠 `panels.js` 的 `bindLeft`）是一只贴底胶囊按钮，星图完全
+  露出；展开用同一枚按钮，`aria-expanded` 同步；
+- 触控目标：空间 chip 54px、主按钮 48px、其余按钮 44px；手势提示按 `(hover: none)`
+  切换成「单指拖动旋转 · 双指缩放 · 点星进入」。
+
+沙箱里起不了无头浏览器，这部分只有 `tests/mobile.test.mjs` 的样式/结构断言，**没有真机
+截图验证**；改完请在手机上过一遍再合并。
 
 ## 部署（阶段 5）
 
@@ -807,6 +844,9 @@ nginx 那一行会调用 `starfield-nginx-doctor`，两个脚本不需要分别�
   之外还要预留 2×库大小的余量，不够就立刻失败并说清差多少——满盘时写备份只会把库一起拖坏。
   另外有体积预算 `STARFIELD_BACKUP_MAX_MB`（默认 4096，`0` = 不设上限）：超过就按最旧的
   **整组**删（库副本 + manifest + 那次的上传快照），最新一组永远保留。
+  快照的新旧顺序由脚本里的 `sorted_names`（Python 读 mtime）算，不依赖 `ls -t`：某些精简或
+  中间层 coreutils 会忽略 `-t`（本机开发环境里就是这样），那样 `prune` 会把刚写完的那份当成
+  最旧的删掉。
 - `starfield-maintain.timer`（每周）：`manage.py optimize_database`（WAL checkpoint +
   PRAGMA optimize），不跑 `VACUUM`（它要等量空闲空间并长时间占写锁）。
 
@@ -977,7 +1017,19 @@ starfield-maintain.timer`。
   `STARFIELD_ACCESS_LOG=0` 时既无日志也无响应头。
 - `tests/view-state.test.mjs`：俯冲时间轴的五个断言——缓动端点与钳制、三态
   `divePlan`、场景替换发生在 `DIVE_MS` 那一帧且光晕峰值等于 `DIVE_VEIL`、遮罩单调、
-  reduced-motion 直接返回 `{phase: 'done'}`。
+  reduced-motion 直接返回 `{phase: 'done'}`；另加取景：`panelBias` 的比例与上限、
+  `frameSystem` 与 `systemFraming` 同源、落点把系统中心推到侧栏让出后的可视区中心
+  （1440×900 / 侧栏 338px 下偏差 <12px）、六种视口×四种半径下外圈星一个都不被裁切、
+  距离夹取在 22..170。
+- `tests/dive.test.mjs`：`scene.js` 的 `transition()` 与 `app.js` 的接线——俯冲沿
+  「相机→被点的星」、镜头停在星近侧 `DIVE_DISTANCE`、场景替换在光晕最亮那一帧、
+  emerge 落到 `frameSystem` 而不是世界总览、`settleFrame()` 是刚体平移（无跳帧）、
+  标签阈值随系统放大（`labelReach`）、`focusNode` 在星系内的拉近距离、`enterMap` 传
+  `frame:{panel}` 且不再有 `mapViews`。
+- `tests/mobile.test.mjs`：手机端星系页——头部单行（`nowrap`、面包屑省略中间层、
+  按钮 44px）、信息卡是贴底 sheet（`top:auto`、62dvh、抓手、`overscroll-behavior`）、
+  收起态是贴底胶囊、触控目标 44/48/54px、`panels.css` 不再残留浮动卡、手势提示按
+  `(hover: none)` 切换。
 - 本地全量：`python -m unittest discover -s tests -p "test_*.py"`。
 
 CI 的 `checks` job 不安装 Django，运行旧实现套件（导入 Django 的用例会自行跳过）；
@@ -997,3 +1049,7 @@ FTS5 搜索索引与 LIKE 回退用例，以及搜索、作品流、引用边与
 `0003_performance_indexes` / `0004_edge` / `0005_search_indexes`、`spaces` 上有
 `spaces_parent`、`spaces_owner` 与 `(owner_id, legacy_key)` 唯一索引，7 个热点索引都已建好，
 以及 `node_search` / `space_search` 与 6 个搜索触发器都在（没有 trigram 的 SQLite 上打印版本并跳过）。
+
+前端的 `node` 用例由 `checks` job 的 `node --test tests/*.test.mjs` 一条命令全跑：`dive`
+与 `mobile` 这两个本轮新增的文件自动包含在内，所以「俯冲方向 / 落点取景 / 手机端 sheet」
+的断言跟着每一次 CI 走，不需要单独加步骤。

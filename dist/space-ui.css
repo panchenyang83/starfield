@@ -27,6 +27,34 @@ body.in-space>.topbar,body.in-space>main,body.in-space>.bottom-bar,body.in-space
 @media(prefers-reduced-motion:reduce){.sp-book{transition:none}}
 .enter-universe{display:flex;align-items:center;justify-content:space-between;gap:12px;letter-spacing:1px;margin:10px 0 12px;min-height:42px}.universe-entry-note{font-size:9px;line-height:1.9;color:#8ba0be;margin:0 0 13px}
 @media(max-width:850px){.universe-entry-note{font-size:8px}.detail-panel .enter-universe{font-size:10px;min-height:37px}}
-@media(max-width:700px){.sp-galaxy>.sp-top{left:18px;right:18px;min-height:94px;padding:12px 0}.sp-galaxy-info{top:112px;left:18px;width:min(300px,calc(100vw - 36px));max-height:min(52dvh,calc(100dvh - 136px));padding:17px 16px 15px}.sp-galaxy-info .panel-eyebrow{margin-bottom:13px}.sp-galaxy-heading h1{font-size:19px}.sp-galaxy-heading .person-avatar{width:32px;height:32px}.sp-world-description{margin:12px 0 8px}.sp-galaxy-info .detail-divider{margin:16px 0 12px}.sp-space-list{gap:7px}.sp-space-chip{padding:10px 9px}}
-@media(max-height:500px){.sp-galaxy>.sp-top{min-height:66px}.sp-galaxy-info{top:80px;max-height:calc(100dvh - 96px)}}
+@media(max-width:700px){.sp-galaxy-info .panel-eyebrow{margin-bottom:10px}.sp-galaxy-heading h1{font-size:20px}.sp-galaxy-heading .person-avatar{width:32px;height:32px}.sp-world-description{margin:12px 0 8px}.sp-galaxy-info .detail-divider{margin:16px 0 12px}.sp-space-list{gap:7px}.sp-space-chip{padding:10px 9px}}
+@media(max-height:500px){.sp-galaxy>.sp-top{min-height:0}.sp-galaxy-info{max-height:min(52dvh,calc(100dvh - 66px))}}
 @media(prefers-reduced-motion:reduce){.sp-space-chip{transition:none}}
+/* --- phones: the galaxy panel docks to the bottom ----------------------- */
+/* The frame header used to wrap onto two rows (back button, then the title on
+   a breadcrumb of its own row) and the info card floated over the left half of
+   the canvas, so a phone opened a galaxy showing a three-row band at the top
+   and a card over the rest: the star map itself was hardly visible and the
+   touch targets sat on top of it. The header is a single row over the canvas
+   now, and the card is a bottom sheet that starts collapsed. */
+@media(max-width:700px){
+  #spaceStage.sp-galaxy>.sp-top{left:0;right:0;top:0;min-height:0;padding:calc(6px + env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) 8px max(10px,env(safe-area-inset-left));gap:6px;flex-wrap:nowrap;align-items:center;background:linear-gradient(180deg,#050810f2,#050810cc 62%,#05081000);border-bottom:0;backdrop-filter:none}
+  #spaceStage.sp-galaxy>.sp-top>.sp-button{min-height:44px;min-width:44px;padding:0 10px;font-size:11px;background:#0b1423b8;border:1px solid var(--border);border-radius:6px;flex-shrink:0}
+  #spaceStage.sp-galaxy>.sp-top>.sp-breadcrumb{order:2;flex:1 1 auto;min-width:0;padding:0;gap:6px;font-size:11px;overflow:hidden;flex-wrap:nowrap}
+  #spaceStage.sp-galaxy>.sp-top>.sp-breadcrumb>.sp-crumb,#spaceStage.sp-galaxy>.sp-top>.sp-breadcrumb>span{display:none}
+  #spaceStage.sp-galaxy>.sp-top>.sp-breadcrumb>.sp-button{min-height:44px;padding:0 8px;font-size:10px;flex-shrink:0}
+  #spaceStage.sp-galaxy>.sp-top>.sp-breadcrumb>strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;letter-spacing:1px}
+  #spaceStage.sp-galaxy>.sp-top>.sp-access{order:3;flex-shrink:0;font-size:9px;max-width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:0}
+  #spaceStage.sp-galaxy>.sp-top>.sp-button:last-of-type{order:4}
+  #spaceStage .sp-galaxy-info{top:auto;bottom:0;left:0;right:0;width:100%;max-width:100%;max-height:min(62dvh,calc(100dvh - 72px - env(safe-area-inset-top)));padding:0 0 max(8px,env(safe-area-inset-bottom));border:0;border-top:1px solid #2a3b57;border-radius:14px 14px 0 0;background:linear-gradient(180deg,#0d1727f7,#070d16fd);box-shadow:0 -18px 50px #0000008c;font-size:13px;overflow:auto;overscroll-behavior:contain;backdrop-filter:blur(16px)}
+  #spaceStage .sp-galaxy-info:before{content:'';position:absolute;top:7px;left:50%;width:38px;height:4px;margin-left:-19px;border-radius:2px;background:#45608957;pointer-events:none}
+  #spaceStage .sp-galaxy-info>.panel-toggle{position:sticky;top:0;z-index:3;min-height:54px;padding:14px 14px 10px;font-size:12px;letter-spacing:1px;background:linear-gradient(180deg,#0d1727,#0d1727e0)}
+  #spaceStage .sp-galaxy-info>.panel-content{padding:2px 14px 14px}
+  #spaceStage .sp-galaxy-info.is-collapsed{left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));bottom:max(10px,env(safe-area-inset-bottom));width:auto;max-width:calc(100vw - 20px);max-height:none;padding:0;border:0;border-radius:12px;background:none;box-shadow:none;overflow:visible}
+  #spaceStage .sp-galaxy-info.is-collapsed:before{display:none}
+  #spaceStage .sp-galaxy-info.is-collapsed>.panel-toggle{justify-content:center;min-height:50px;padding:0 16px;border:1px solid var(--border);border-radius:12px;background:#0b1423f2;box-shadow:0 12px 32px #00000073;backdrop-filter:blur(16px);font-size:12px}
+  #spaceStage .sp-galaxy-info .sp-space-chip{min-height:54px}
+  #spaceStage .sp-galaxy-info .panel-content>.sp-primary{min-height:48px}
+  #spaceStage .sp-galaxy-info .sp-button{min-height:44px}
+  #spaceStage .sp-galaxy-info .sp-galaxy-guide{font-size:10px;line-height:1.9}
+}

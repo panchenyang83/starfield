@@ -236,6 +236,12 @@ class DeployUnitTests(unittest.TestCase):
         self.assertIn("database_sha256", body)
         # A manifest older than the copy it describes must not be trusted.
         self.assertIn("integrity_check", body)
+        # Arithmetic must not nest command substitution: bash builds that keep
+        # the literal text (Git Bash on Windows does) would assign "$(( ... ))"
+        # to DB_KB and abort the space check before a single byte is copied.
+        self.assertNotRegex(body, r"\$\(\(\s*\$\(")
+        self.assertNotIn("ls -1t", body)
+        self.assertIn("sorted_names", body)
 
     def test_installer_installs_and_starts_the_health_probe(self):
         body = text(INSTALL)

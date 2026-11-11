@@ -5,8 +5,9 @@ import {
   normalizeView, parseStoredView, urlView, preferredView, viewControls, listSummary, scopeSummary, cardLabel, mySeat,
   draftPayload, draftIsEmpty, readDraft, draftNotice,
   DIVE_MS, EMERGE_MS, DIVE_FOV, DIVE_VEIL, BLINK_MS,
-  easeInCubic, easeOutCubic, divePlan, diveFrame,
+  easeInCubic, easeOutCubic, easeInOutCubic, divePlan, diveFrame, DIVE_DISTANCE,
   SYSTEM_MIN_DISTANCE, SYSTEM_MAX_DISTANCE, constellationExtent, systemFraming, revealDistance,
+  PANEL_MAX_BIAS, panelBias, frameSystem,
 } from '../dist/view-state.js';
 
 test('the stored view is normalised to exactly two states', () => {
@@ -181,6 +182,29 @@ test('the veil only brightens on the way in and only clears on the way out', () 
   }
 });
 
+test('the fall decelerates into the star instead of slamming into it', () => {
+  const plan = divePlan({ hasOrigin: true });
+  const late = diveFrame({ elapsed: DIVE_MS * 0.9, plan });
+  // easeInCubic was at 0.73 here: the camera was still at full speed one frame
+  // before the swap, which is what made the arrival flash.
+  assert.ok(late.eased > 0.95, 'almost the whole approach is spent before the last tenth');
+  assert.equal(diveFrame({ elapsed: DIVE_MS * 0.5, plan }).eased, 0.5, 'the curve is symmetric');
+  assert.equal(easeInOutCubic(0), 0);
+  assert.equal(easeInOutCubic(1), 1);
+  assert.equal(easeInOutCubic(-1), 0);
+  assert.equal(easeInOutCubic(undefined), 0);
+});
+
+test('the arrival stays a wash, not a flash', () => {
+  // At 6.5 units, with a 34 degree lens and a 0.55 wash, the additive halo of
+  // the star covered the whole viewport for the last few frames.
+  assert.ok(DIVE_DISTANCE >= 12, 'the fall stops far enough out that the halo is not the screen');
+  assert.ok(DIVE_FOV >= 38, 'the lens narrows gently');
+  assert.ok(DIVE_VEIL <= 0.45, 'the wash stays a wash');
+  const plan = divePlan({ hasOrigin: true });
+  assert.equal(diveFrame({ elapsed: DIVE_MS, plan }).veil, DIVE_VEIL, 'and still peaks at the swap');
+});
+
 test('reduced motion swaps the scene without any of it', () => {
   const frame = diveFrame({ elapsed: 0, plan: divePlan({ hasOrigin: true, reducedMotion: true }) });
   assert.deepEqual(frame, { phase: 'done', t: 1, eased: 1, veil: 0, fov: 43 });
@@ -210,4 +234,63 @@ test('the bloom opens closer than the resting frame but outside the cloud', () =
   assert.ok(revealDistance({ extent: 4, fov: 43, aspect: 1.6 }) >= 4 * 1.2);
   assert.equal(revealDistance({ extent: 10000, fov: 43, aspect: 1.6 }), SYSTEM_MAX_DISTANCE);
 });
+test('a framed system is slid clear of the panel that covers the left edge', () => {
+  assert.equal(panelBias({ width: 1440, panel: 0 }), 0);
+  assert.equal(panelBias(), 0, 'no panel, no bias');
+  const desktop = panelBias({ width: 1440, panel: 338 });
+  assert.ok(desktop > 0.1 && desktop < PANEL_MAX_BIAS, 'a 338px panel asks for a visible shift, got ' + desktop);
+  assert.equal(panelBias({ width: 700, panel: 338 }), PANEL_MAX_BIAS, 'a narrow screen cannot push the system off the other side');
+  assert.equal(panelBias({ width: 1440, panel: 100000 }), PANEL_MAX_BIAS, 'the bias is capped');
+  assert.equal(panelBias({ width: 1440, panel: -5 }), 0, 'junk never leans the camera');
+  assert.ok(panelBias({ width: 0, panel: 10 }) >= 0);
+});
+
+test('the settled frame keeps the whole system in view and off the panel', () => {
+  const aspect = 1.6;
+  const plain = frameSystem({ extent: 30, fov: 43, aspect });
+  assert.equal(plain.distance, systemFraming({ extent: 30, fov: 43, aspect }));
+  assert.equal(plain.offset, 0, 'no bias means no shift');
+  const biased = frameSystem({ extent: 30, fov: 43, aspect, bias: panelBias({ width: 1440, panel: 338 }) });
+  assert.equal(biased.distance, plain.distance, 'the bias moves the camera sideways, not back');
+  assert.ok(biased.offset < 0, 'a positive bias moves the system to the right of the screen');
+  const visible = 2 * plain.distance * Math.tan(43 * Math.PI / 360) * aspect;
+  assert.ok(Math.abs(biased.offset) < visible / 2, 'the system never leaves the screen');
+  const capped = frameSystem({ extent: 30, fov: 43, aspect, bias: 1 });
+  assert.ok(Math.abs(capped.offset) <= visible * PANEL_MAX_BIAS + 1e-6, 'the shift is capped');
+  const portrait = frameSystem({ extent: 30, fov: 43, aspect: 0.6, bias: 0.12 });
+  assert.ok(Math.abs(portrait.offset) < Math.abs(biased.offset), 'a portrait viewport shows less width to share');
+});
+
+test('no star is cropped at rest, with or without the panel shift', () => {
+  const tanY = Math.tan(43 * Math.PI / 360);
+  // Twelve children put the farthest star about 24 units out, so that is the
+  // widest system the framing has to hold on a phone as well as a desktop.
+  for (const extent of [4, 12, 20, 24]) {
+    for (const aspect of [0.46, 0.75, 1, 1.3, 1.6, 2.4]) {
+      const bias = aspect > 1 ? panelBias({ width: 1440, panel: 338 }) : 0;
+      const { distance, offset } = frameSystem({ extent, fov: 43, aspect, bias });
+      assert.ok(extent <= distance * tanY + 1e-6, 'extent ' + extent + ' aspect ' + aspect + ' is cropped vertically');
+      assert.ok(extent + Math.abs(offset) <= distance * tanY * aspect + 1e-6, 'extent ' + extent + ' aspect ' + aspect + ' is cropped horizontally');
+    }
+  }
+});
+
+test('the resting system sits in the middle of the area the panel leaves free', () => {
+  const width = 1440, height = 900, panel = 338;
+  const aspect = width / height;
+  const { distance, offset } = frameSystem({ extent: 24, fov: 43, aspect, bias: panelBias({ width, panel }) });
+  const tanX = Math.tan(43 * Math.PI / 360) * aspect;
+  const ndc = -offset / (distance * tanX);
+  const screenX = (0.5 + ndc / 2) * width;
+  const free = panel + (width - panel) / 2;
+  assert.ok(Math.abs(screenX - free) < 12, 'system centre lands at ' + screenX + 'px, the free area centre is ' + free + 'px');
+  assert.ok(screenX > panel + 40, 'the system is clear of the panel');
+});
+
+test('the framing gives up before the camera runs away', () => {
+  const huge = frameSystem({ extent: 400, fov: 43, aspect: 1.6 });
+  assert.equal(huge.distance, SYSTEM_MAX_DISTANCE);
+  assert.equal(frameSystem({ extent: 0, fov: 43, aspect: 1.6 }).distance, SYSTEM_MIN_DISTANCE);
+});
+
 

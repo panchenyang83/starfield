@@ -1,6 +1,6 @@
 import * as THREE from './vendor/three.module.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
-import { DIVE_DISTANCE, constellationExtent, divePlan, easeInCubic, easeOutCubic, revealDistance } from './view-state.js';
+import { DIVE_DISTANCE, constellationExtent, divePlan, easeInOutCubic, easeOutCubic, frameSystem, panelBias, systemFraming } from './view-state.js';
 
 const TAU = Math.PI * 2;
 const VOID = 0x050810;
@@ -168,6 +168,10 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
   const overviewPosition = compactOverview ? new THREE.Vector3(3, 47, 194) : new THREE.Vector3(3, 29, 111);
   const overviewTarget = compactOverview ? new THREE.Vector3(0, -5, 0) : new THREE.Vector3(0, 0, 0);
   camera.position.copy(overviewPosition);
+  // A galaxy is framed for its own extent rather than the world overview, and
+  // its labels have to survive the longer camera distance that implies.
+  let systemMode = false;
+  let systemExtent = 0;
   const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
   let reducedMotion = motionQuery.matches;
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -398,7 +402,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       const label = document.createElement('div');
       label.className = 'scene-label node-label';
       label.textContent = node.name;
-      label.style.cssText = 'position:absolute;left:0;top:0;white-space:nowrap;pointer-events:none;color:#acbbcf;font:11px -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:1px;text-shadow:0 1px 9px #050810,0 0 12px #050810;will-change:transform;transition:color .2s;';
+      label.style.cssText = 'position:absolute;left:0;top:0;white-space:nowrap;pointer-events:none;color:#acbbcf;font:11px -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:1px;text-shadow:0 1px 9px #050810,0 0 12px #050810;will-change:transform;transition:color .2s,opacity .22s;';
       labelLayer.append(label);
       const clusterIndex = clusterCounts.get(node.cluster) || 0;
       clusterCounts.set(node.cluster, clusterIndex + 1);
@@ -411,6 +415,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     }
     buildBridges();
     refreshFilter();
+    systemExtent = constellationExtent(records.map((record) => record.position.toArray()));
     if (selectedId !== null && recordMap.has(selectedId)) selection.position.copy(recordMap.get(selectedId).position).add(content.position);
     else selection.visible = false;
   }
@@ -484,7 +489,13 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     markSelected(id);
     const direction = camera.position.clone().sub(controls.target).normalize();
     const target = record.position.clone().add(content.position);
-    animateCamera(target, target.clone().add(direction.multiplyScalar(width < 700 ? 48 : 43)));
+    // Stay inside the frame the system already has: pulling back to the world
+    // distance made a tap on a small galaxy throw it away from the reader.
+    const framed = systemFraming({ extent: systemExtent, fov: camera.fov, aspect: width / Math.max(height, 1) });
+    const reach = systemMode
+      ? Math.min(width < 700 ? 48 : 43, Math.max(18, framed * 0.72))
+      : width < 700 ? 48 : 43;
+    animateCamera(target, target.clone().add(direction.multiplyScalar(reach)));
   }
 
   function focusCluster(id) {
@@ -501,13 +512,17 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     animateCamera(overviewTarget, overviewPosition, 1500);
   }
 
-  // World map <-> one constellation. Falls into the clicked star, swaps the
-  // scene at the closest frame behind the veil, then blooms the new
-  // constellation where that star was and flies it back to the middle.
+  // World map <-> one constellation. The camera falls into the clicked star
+  // along the line it is already looking down, the scene is swapped at the
+  // closest frame behind the veil, and the new constellation is then framed for
+  // its own extent. That last step matters: the emerge used to fly back out to
+  // the world overview, so a galaxy twenty units wide ended up a speck in a
+  // viewport framed for a hundred and ten.
   // swap() must be synchronous: setNodes rebuilds the whole constellation.
-  function transition({ dive = null, swap, destination = null, plan = null } = {}) {
+  function transition({ dive = null, swap, destination = null, plan = null, frame = false } = {}) {
     const hasOrigin = Array.isArray(dive) && dive.length === 3;
     const config = plan || divePlan({ hasOrigin, reducedMotion });
+    systemMode = Boolean(frame);
     animation = null;
     settleContent();
     const applyDestination = () => {
@@ -520,52 +535,106 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       }
       controls.update();
     };
+    // Approach the star from the side the reader is looking from, so it grows in
+    // the middle of the screen. The old line ran from the world centre to the
+    // camera, which slid the star in from the edge.
+    const centre = hasOrigin ? vector(dive) : new THREE.Vector3();
+    const approach = new THREE.Vector3(0, 0, 1);
+    if (hasOrigin) {
+      approach.copy(centre).sub(camera.position);
+      if (approach.lengthSq() < 1e-6) approach.copy(camera.position).sub(controls.target);
+      if (approach.lengthSq() < 1e-6) approach.set(0, 0, 1);
+      approach.normalize();
+    }
+    // Where the new system comes to rest and the closer shot it blooms out of,
+    // both in the coordinates the new scene is built in.
+    const framedView = () => {
+      const extent = constellationExtent(records.map((record) => record.position.toArray()));
+      const aspect = width / Math.max(height, 1);
+      const panel = frame && typeof frame === 'object' ? frame.panel : 0;
+      const view = frameSystem({ extent, aspect, bias: panelBias({ width, panel }) });
+      const back = approach.clone().negate();
+      back.y += 0.18;
+      if (back.lengthSq() < 1e-6) back.set(0, 0, 1);
+      back.normalize();
+      const right = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), back);
+      if (right.lengthSq() < 1e-6) right.set(1, 0, 0);
+      right.normalize().multiplyScalar(view.offset);
+      const target = centre.clone().add(right);
+      // When the reader fell in, the reveal simply continues the fall: it
+      // starts where the dive stopped, so the new constellation fills the view
+      // and settles into its frame with no jump in scale. A route-led entry has
+      // no fall to continue, so it starts just outside the resting frame.
+      const bloom = hasOrigin ? DIVE_DISTANCE : view.distance * 1.06;
+      return {
+        target,
+        position: target.clone().add(back.clone().multiplyScalar(view.distance)),
+        bloom: target.clone().add(back.clone().multiplyScalar(bloom)),
+      };
+    };
+    // The group is pinned onto the clicked star for the swap. Moving the camera
+    // and the target by the same vector afterwards puts the group back at the
+    // origin without a frame of drift.
+    const settleFrame = () => {
+      camera.position.sub(centre);
+      controls.target.sub(centre);
+      content.position.set(0, 0, 0);
+      controls.update();
+    };
     if (config.instant) {
+      if (hasOrigin) content.position.copy(centre);
       swap();
-      applyDestination();
+      if (frame) {
+        const view = framedView();
+        controls.target.copy(view.target);
+        camera.position.copy(view.position);
+        controls.update();
+        settleFrame();
+      } else {
+        applyDestination();
+      }
       camera.fov = 43;
       camera.updateProjectionMatrix();
       setVeil(0);
       return;
     }
-    const target = hasOrigin ? vector(dive) : controls.target.clone();
-    const direction = camera.position.clone().sub(controls.target);
-    if (direction.lengthSq() < 1e-6) direction.set(0, 0, 1);
-    direction.normalize();
-    const position = hasOrigin ? target.clone().add(direction.clone().multiplyScalar(DIVE_DISTANCE)) : camera.position.clone();
-    animateCamera(target, position, {
+    const position = hasOrigin
+      ? centre.clone().sub(approach.clone().multiplyScalar(DIVE_DISTANCE))
+      : camera.position.clone();
+    animateCamera(centre, position, {
       duration: config.diveMs,
-      ease: easeInCubic,
+      ease: easeInOutCubic,
       fov: config.fov,
       fromVeil: 0,
       toVeil: config.veil,
       onDone: () => {
         // The new map is built around the origin of its own coordinate space.
         // Pinning the whole group onto the star that was just clicked is what
-        // makes the galaxy open in place instead of at the middle of the world;
-        // the emerge then slides the group home while the camera pulls out, so
-        // the constellation grows out of the star the reader pointed at.
-        if (hasOrigin) content.position.copy(target);
+        // makes the galaxy open in place instead of at the middle of the world.
+        if (hasOrigin) content.position.copy(centre);
         swap();
-        if (hasOrigin) {
-          const extent = constellationExtent(records.map((record) => record.position.toArray()));
-          // Frame the system for the lens the dive left behind; the emerge then
-          // widens the lens back to 43 as the camera pulls out.
-          const distance = revealDistance({ extent, fov: camera.fov, aspect: width / Math.max(height, 1) });
-          controls.target.copy(target);
-          camera.position.copy(target).add(direction.clone().multiplyScalar(distance));
-          controls.update();
+        if (!frame) {
+          animateCamera(
+            destination ? vector(destination.target) : overviewTarget.clone(),
+            destination ? vector(destination.position) : overviewPosition.clone(),
+            { duration: config.emergeMs, ease: easeOutCubic, fov: 43, fromVeil: config.veil, toVeil: 0 },
+          );
+          return;
         }
-        const emergeTarget = destination ? vector(destination.target) : overviewTarget.clone();
-        const emergePosition = destination ? vector(destination.position) : overviewPosition.clone();
-        animateCamera(emergeTarget, emergePosition, {
+        const view = framedView();
+        // The reveal picks up exactly where the fall stopped, so the new
+        // constellation is seen from inside and then drawn back to its frame.
+        // Easing both ends keeps the pull-out from starting at full speed.
+        controls.target.copy(view.target);
+        camera.position.copy(view.bloom);
+        controls.update();
+        animateCamera(view.target, view.position, {
           duration: config.emergeMs,
-          ease: easeOutCubic,
+          ease: easeInOutCubic,
           fov: 43,
           fromVeil: config.veil,
           toVeil: 0,
-          fromContent: hasOrigin ? content.position.clone() : null,
-          toContent: hasOrigin ? new THREE.Vector3() : null,
+          onDone: settleFrame,
         });
       },
     });
@@ -584,14 +653,23 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     return { x: (projected.x * 0.5 + 0.5) * width, y: (-projected.y * 0.5 + 0.5) * height, visible: projected.z > -1 && projected.z < 1 && projected.x > -1.1 && projected.x < 1.1 && projected.y > -1.1 && projected.y < 1.1 };
   }
 
+  // Labels that are snapped to whole pixels step one pixel at a time while a
+  // galaxy turns slowly, and the eye reads that as a stutter. Sub-pixel values
+  // let the compositor interpolate it away.
+  const subpixel = (value) => Math.round(value * 100) / 100;
+
   function updateLabels() {
     const cameraDistance = camera.position.distanceTo(controls.target);
+    // A framed galaxy rests further out than the world does, so its labels get
+    // the distance the frame actually needs instead of a fixed 78 units.
+    const framed = systemFraming({ extent: systemExtent, fov: camera.fov, aspect: width / Math.max(height, 1) });
+    const labelReach = systemMode ? Math.max(78, framed * 1.15) : 78;
     const occupied = [];
     const clusterOpacity = clamp((cameraDistance - 37) / 36, 0, 0.82);
     for (const { label, position, cluster } of clusterLabels) {
       const point = project(position);
       const active = filterIds === null || records.some((record) => record.node.cluster === cluster.id && record.active);
-      label.style.transform = `translate3d(${Math.round(point.x)}px,${Math.round(point.y)}px,0)`;
+      label.style.transform = `translate3d(${subpixel(point.x)}px,${subpixel(point.y)}px,0)`;
       label.style.opacity = point.visible ? String(clusterOpacity * (active ? 1 : 0.2)) : '0';
     }
     const ordered = [...records].sort((a, b) => {
@@ -603,18 +681,25 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       record.screen = point;
       const important = record.node.id === selectedId || record === hovered;
       worldScratch.copy(record.position).add(content.position);
-      const near = cameraDistance < 78 && camera.position.distanceTo(worldScratch) < 100;
+      // Hysteresis. A label that is already drawn only gives way once something
+      // overlaps it properly, and a hidden one needs extra clearance before it
+      // is shown, so labels stop blinking on and off while the camera turns.
+      const shown = record.labelShown === true;
+      const slack = shown ? -6 : 6;
+      const reach = shown ? labelReach + 8 : labelReach;
+      const near = cameraDistance < reach && camera.position.distanceTo(worldScratch) < reach + 22;
       const showAtOverview = width > 800 && (record.clusterIndex === 0 || record.clusterIndex === 3);
       let visible = point.visible && record.active && (important || near || showAtOverview);
       const labelWidth = Math.max(String(record.node.name).length * 12, 48);
       const x = point.x + 12;
       const y = point.y + 10;
       if (visible && !important) {
-        if (x < 8 || x + labelWidth > width - 12 || y < 90 || y > height - 65) visible = false;
-        if (occupied.some((box) => x < box.x + box.w && x + labelWidth > box.x && y < box.y + 27 && y + 20 > box.y)) visible = false;
+        if (x < 8 + slack || x + labelWidth > width - 12 - slack || y < 90 + slack || y > height - (systemMode && width <= 700 ? 96 : 65) - slack) visible = false;
+        if (occupied.some((box) => x + slack < box.x + box.w && x + labelWidth - slack > box.x && y + slack < box.y + 27 && y + 20 - slack > box.y)) visible = false;
       }
       if (visible) occupied.push({ x: x - 10, y: y - 6, w: labelWidth + 24 });
-      record.label.style.transform = `translate3d(${Math.round(x)}px,${Math.round(y)}px,0)`;
+      record.labelShown = visible;
+      record.label.style.transform = `translate3d(${subpixel(x)}px,${subpixel(y)}px,0)`;
       record.label.style.opacity = visible ? String(important ? 1 : near ? 0.64 : 0.48) : '0';
       record.label.style.color = important ? '#eef5ff' : '#acbbcf';
     }

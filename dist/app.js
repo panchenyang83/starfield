@@ -16,7 +16,6 @@ const panels=createPanelControls({detail:$('detailPanel')});
 panels.bindLeft(document.querySelector('.left-rail'),'星海导航');
 const demoSpaces=createDemoSpaces(demoNodes);
 let spacesUI=null,worldView=null;
-const mapViews=new Map();
 let accountReady=false, accountBusy=false, authMode='login', afterAuthAction=null, publicGeneration=0, spaceGeneration=0;
 let editorRevision=null, editorOwner=null, saving=false, conflict=false, fileReading=false, editorGeneration=0, accountProblem='';
 let viewMode='map', lastFiltered=[], editorDirty=false, draftTimer;
@@ -588,7 +587,7 @@ for(const dialog of [$('editorDialog'),$('spaceDialog'),$('accountDialog')])dial
 try{universe=createUniverse($('universe'),{nodes,clusters,veil:$('diveVeil'),onSelect:n=>spacesUI?.galaxy?spacesUI.go(n.id,n.position):selectNode(n),onHover:(n,p)=>{const box=$('hoverCard');box.hidden=!n||Boolean(spacesUI?.active);if(n){box.replaceChildren(text('span',n.name),text('small',`${n.owner} · 点击进入星系`));box.style.left=`${Math.min(p.x+18,innerWidth-210)}px`;box.style.top=`${Math.min(p.y+18,innerHeight-100)}px`;}}});updateRotation();}
 catch(err){console.error('Starfield scene unavailable',err);setView('list');}
 renderClusters();selected=demoNodes.find(n=>n.featured)||demoNodes[0];renderDetail();applyFilters();setView(universe?storedView():'list');
-spacesUI=createSpaceUI({account,notify,demoSpaces,panels,onDeleted:result=>{publicGeneration++;spaceGeneration++;const previous=personal?.id;account.node=result.node;personal=result.node;publicNodes=publicNodes.filter(n=>n.id!==previous);if(personal)publicNodes.push(asSummary(personal));rebuildNodes();renderAccount();},legacyHtml:templateHtml,login:()=>openAccount(),enterMap:(list,id,origin)=>{if(!worldView)worldView=universe?.getView();if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=id;const swap=()=>{universe?.setNodes(list);universe?.setFilter(null);};if(universe)universe.transition({dive:origin||null,swap,destination:mapViews.get(id)||null});else swap();},leaveMap:()=>{if(mapViews.current&&universe)mapViews.set(mapViews.current,universe.getView());mapViews.current=null;const swap=()=>{universe?.setNodes(nodes);applyFilters();};if(universe)universe.transition({swap,destination:worldView||null});else swap();worldView=null;}});
+spacesUI=createSpaceUI({account,notify,demoSpaces,panels,onDeleted:result=>{publicGeneration++;spaceGeneration++;const previous=personal?.id;account.node=result.node;personal=result.node;publicNodes=publicNodes.filter(n=>n.id!==previous);if(personal)publicNodes.push(asSummary(personal));rebuildNodes();renderAccount();},legacyHtml:templateHtml,login:()=>openAccount(),enterMap:(list,id,origin)=>{if(!worldView)worldView=universe?.getView();const swap=()=>{universe?.setNodes(list);universe?.setFilter(null);};const panel=window.matchMedia('(max-width:700px)').matches?0:338;if(universe)universe.transition({dive:origin||null,swap,frame:{panel}});else swap();},leaveMap:()=>{const swap=()=>{universe?.setNodes(nodes);applyFilters();};if(universe)universe.transition({swap,destination:worldView||null});else swap();worldView=null;}});
 if(location.hash.startsWith('#space/d-'))spacesUI.ready();
 renderAccount();connectAccounts();loadPublicNodes();
 window.addEventListener('pagehide',e=>{if(!e.persisted)universe?.dispose();});

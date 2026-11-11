@@ -63,8 +63,32 @@ print("%d %d" % (count, total))
 PY
 }
 
+# Names in $1 matching the glob $2, newest first.  Sorting happens in Python
+# rather than in "ls -t": the script already needs the interpreter, and busybox
+# or shimmed coreutils on some hosts ignore -t (the sandbox this was developed
+# in does), which would make prune delete the copy it just wrote.
+sorted_names() {
+    [ -d "$1" ] || return 0
+    "$PY" - "$1" "$2" <<'PY'
+import fnmatch
+import os
+import sys
+
+directory, pattern = sys.argv[1], sys.argv[2]
+rows = []
+for name in os.listdir(directory):
+    if fnmatch.fnmatch(name, pattern):
+        rows.append((os.path.getmtime(os.path.join(directory, name)), name))
+rows.sort(reverse=True)
+for _mtime, name in rows:
+    print(name)
+PY
+}
+
 verify() {
-    newest=$(ls -1dt "$DEST"/starfield-*.manifest 2>/dev/null | head -n 1 || true)
+    newest_name=$(sorted_names "$DEST" 'starfield-*.manifest' | head -n 1 || true)
+    newest=""
+    [ -n "$newest_name" ] && newest="$DEST/$newest_name"
     if [ -z "$newest" ]; then
         echo "backup: no manifest in $DEST to verify" >&2
         exit 1
@@ -130,7 +154,11 @@ mkdir -p "$DEST"
 # to start unless the destination can hold the copy (2x the database: the
 # snapshot plus WAL-sized headroom) and still keep the reserve the service
 # runs on.
-DB_KB=$(( $(wc -c < "$DB") / 1024 + 1 ))
+# Keep command substitution out of the arithmetic: some bash builds (Git Bash
+# on Windows) keep the literal text instead of the number, and a backup script
+# that dies on line 2 of the space check is not a backup.
+DB_BYTES=$(wc -c < "$DB")
+DB_KB=$(( DB_BYTES / 1024 + 1 ))
 NEED_KB=$(( DB_KB * 2 + MIN_FREE_KB ))
 FREE_KB=$(df -Pk "$DEST" 2>/dev/null | awk 'NR == 2 {print $4}')
 if [ -n "${FREE_KB:-}" ] && [ "$FREE_KB" -lt "$NEED_KB" ]; then
@@ -225,10 +253,9 @@ push() {
 push
 
 prune() {
-    # shellcheck disable=SC2012  # names are ours and contain no whitespace
-    ls -1dt "$DEST"/$1 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r old; do
-        rm -rf -- "$old"
-        echo "backup: pruned $old"
+    sorted_names "$DEST" "$1" | tail -n +$((KEEP + 1)) | while read -r name; do
+        rm -rf -- "$DEST/$name"
+        echo "backup: pruned $DEST/$name"
     done
 }
 prune 'starfield-*.sqlite3'
@@ -247,12 +274,12 @@ prune_size() {
         total=$(du -sk "$DEST" 2>/dev/null | awk 'NR == 1 {print $1}')
         [ -n "${total:-}" ] || return 0
         [ "$total" -le "$MAX_KB" ] && return 0
-        count=$(ls -1 "$DEST"/starfield-*.sqlite3 2>/dev/null | wc -l)
+        names=$(sorted_names "$DEST" 'starfield-*.sqlite3')
+        count=$(printf '%s\n' "$names" | grep -c . || true)
         [ "$count" -le 1 ] && return 0
-        # shellcheck disable=SC2012  # names are ours and contain no whitespace
-        oldest=$(ls -1dt "$DEST"/starfield-*.sqlite3 2>/dev/null | tail -n 1)
+        oldest=$(printf '%s\n' "$names" | tail -n 1)
         [ -n "$oldest" ] || return 0
-        base=$(basename "$oldest")
+        base=$oldest
         old_stamp=${base#starfield-}
         old_stamp=${old_stamp%.sqlite3}
         rm -rf -- "$DEST/starfield-$old_stamp.sqlite3" \
