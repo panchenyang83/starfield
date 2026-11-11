@@ -19,6 +19,7 @@ from django.http import FileResponse, HttpResponse
 
 from . import deletion as deletion_service
 from . import files as file_service
+from . import gallery as gallery_service
 from . import search as search_service
 from . import service
 from . import spaces as spaces_service
@@ -340,6 +341,11 @@ def api(request, path=""):
         if request.method == "GET":
             if target == "health":
                 return health(request)
+            if target == "gallery":
+                # The content side of the community: newest public works,
+                # no session, no map.  Bounded by limit (1-20).
+                return json_response(200, gallery_service.recent(request.GET.get("kind"),
+                                                                 request.GET.get("limit")))
             if target == "search":
                 # Public, read-only and bounded: the same envelope as every
                 # other /api route, with no session required.
