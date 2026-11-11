@@ -238,14 +238,16 @@ export function constellationExtent(points = []) {
 
 // How far the camera must sit from the centre of a system for the whole system
 // to fit the screen. The fov is vertical, so a portrait viewport is limited by
-// its width instead.
+// its width instead; `fill` is the share of that short half-axis the system may
+// cover, which is why the distance divides by it. (It used to multiply, which
+// put the outer stars 8% outside the frame.)
 export function systemFraming({ extent = 0, fov = 43, aspect = 1.6, fill = SYSTEM_FILL } = {}) {
   const radius = Math.max(Number(extent) || 0, 4);
   const degrees = Math.min(100, Math.max(10, Number(fov) || 43));
   const lens = Math.tan(degrees * Math.PI / 360);
   const span = lens * Math.min(1, Math.max(0.35, Number(aspect) || 1));
   const share = Math.min(1.4, Math.max(0.4, Number(fill) || SYSTEM_FILL));
-  const distance = radius * share / Math.max(span, 0.05);
+  const distance = radius / Math.max(share * span, 0.05);
   return Math.min(SYSTEM_MAX_DISTANCE, Math.max(SYSTEM_MIN_DISTANCE, Math.round(distance * 10) / 10));
 }
 
@@ -256,5 +258,40 @@ export function revealDistance({ extent = 0, fov = 43, aspect = 1.6 } = {}) {
   const radius = Math.max(Number(extent) || 0, 4);
   const framed = systemFraming({ extent, fov, aspect }) * SYSTEM_REVEAL;
   return Math.round(Math.min(SYSTEM_MAX_DISTANCE, Math.max(radius * 1.2, framed)) * 10) / 10;
+}
+
+// --- keeping a framed system clear of the side panel ----------------------
+// On a wide screen the galaxy panel covers the left edge of the canvas, so a
+// system framed on the screen centre reads as if it sat under the panel. The
+// camera is slid along its own right axis by the share of the viewport the
+// panel takes, which moves the stars into the area the reader can actually see.
+export const PANEL_MAX_BIAS = 0.16;      // never push the system further than this share of half the width
+
+export function panelBias({ width = 1440, panel = 0 } = {}) {
+  const span = Math.max(Number(width) || 0, 1);
+  const hidden = Math.min(Math.max(Number(panel) || 0, 0), span * 0.42);
+  return Math.min(PANEL_MAX_BIAS, hidden / 2 / span);
+}
+
+// The resting camera for one constellation: far enough back for all of it to
+// fit, and slid sideways to clear the panel. A positive offset moves the
+// system towards the right edge of the screen, so apply it on the camera's
+// right axis (cross of world-up and the view direction).
+export function frameSystem({ extent = 0, fov = 43, aspect = 1.6, fill = SYSTEM_FILL, bias = 0 } = {}) {
+  const radius = Math.max(Number(extent) || 0, 4);
+  const degrees = Math.min(100, Math.max(10, Number(fov) || 43));
+  const lens = Math.tan(degrees * Math.PI / 360);
+  const wide = Math.max(0.35, Number(aspect) || 1);
+  const share = Math.min(PANEL_MAX_BIAS, Math.max(0, Number(bias) || 0));
+  let distance = systemFraming({ extent, fov, aspect, fill });
+  if (share) {
+    // The camera is slid sideways by `share` of the full width, so the free half
+    // of the frame has to hold the system plus that shift, with a small margin.
+    const across = Math.max(0.4, 1 - 2 * share - 0.03);
+    const room = radius / Math.max(wide * across * lens, 0.05);
+    distance = Math.round(Math.min(SYSTEM_MAX_DISTANCE, Math.max(distance, room)) * 10) / 10;
+  }
+  const visible = 2 * distance * lens * wide;
+  return { distance, offset: share ? -share * visible : 0 };
 }
 
