@@ -38,7 +38,17 @@ def indexes(cursor, table):
 # one is only a warning here.
 # Tables that did not exist in the legacy DDL: the migrations create them when
 # the database is adopted, so a missing one is not drift.
-LATER_TABLES = {"edges"}
+LATER_TABLES = {"edges", "account_bindings", "api_tokens", "moderation_events", "reports"}
+
+# Columns that migrations add to legacy tables after adoption (0006).  A
+# database that has not been migrated yet legitimately lacks them, so they are
+# notices rather than drift -- the operator still hears about every one.
+LATER_COLUMNS = {
+    "users": {"role", "primary_user_id", "account_kind", "status",
+              "policy_version", "policy_accepted_at"},
+    "nodes": {"responsible_user_id", "ai_generated", "ai_label_version"},
+    "spaces": {"responsible_user_id", "ai_generated", "ai_label_version"},
+}
 
 LEGACY_INDEXES = {
     ("sessions", False, ("user_id",)),
@@ -75,7 +85,10 @@ def inspect(cursor):
         expected = {field.column: (field.db_type(connection) or "").lower()
                     for field in model._meta.concrete_fields}
         for name in sorted(set(expected) - set(actual)):
-            problems.append(table + " 缺少列 " + name)
+            if name in LATER_COLUMNS.get(table, ()):
+                warnings.append(table + " 缺少列 " + name + "，migrate 之后会由 0006 补上")
+            else:
+                problems.append(table + " 缺少列 " + name)
         for name in sorted(set(actual) - set(expected)):
             problems.append(table + " 多出列 " + name)
         for name in sorted(set(expected) & set(actual)):

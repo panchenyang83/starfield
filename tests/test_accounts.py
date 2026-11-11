@@ -370,12 +370,20 @@ class AccountHTTPTests(unittest.TestCase):
         self.register()
         self.save()
         with contextlib.closing(sqlite3.connect(self.database)) as db:
-            original = db.execute("SELECT * FROM nodes").fetchone()
+            # Read the two payload columns by name: the legacy DDL declares
+            # summary_data before data while the Django model declares data
+            # first, and the Django tables carry extra responsibility columns
+            # that a positional INSERT would miss.
+            summary_data, data = db.execute(
+                "SELECT summary_data, data FROM nodes").fetchone()
             for i in range(500):
                 key = "fixture-"+str(i)
-                db.execute("INSERT INTO users VALUES (?,?,?,?,?)", (key, key, key, "unused", 0))
-                summary_node = json.loads(original[4]); summary_node["id"] = key
-                db.execute("INSERT INTO nodes VALUES (?,?,?,?,?,?)", (key, key, 1, original[3], json.dumps(summary_node), i))
+                db.execute("INSERT INTO users (id, username, username_key, password_hash,"
+                           " created_at) VALUES (?,?,?,?,?)", (key, key, key, "unused", 0))
+                summary_node = json.loads(data); summary_node["id"] = key
+                db.execute("INSERT INTO nodes (user_id, node_id, revision, summary_data,"
+                           " data, updated_at) VALUES (?,?,?,?,?,?)",
+                           (key, key, 1, summary_data, json.dumps(summary_node), i))
             db.commit()
         status, _, body = self.request("GET", "/api/nodes", cookie=False)
         self.assertEqual(status, 200)

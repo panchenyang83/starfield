@@ -33,6 +33,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 15 | `feature/runtime-cve` | 运行时 CVE 基线表（Python / Django / pip / Node / PHP / Tomcat / Java / Go / Rust / .NET / LiteLLM / nginx，按 used/dev/unused 标注本项目是否使用）与只读体检脚本，装机时自动跑一次 | 已提交 PR（#22） |
 | 16 | `feature/stability` | 稳定性加固：容量单一来源（闸门槽数与 workers×threads 对齐）、探针不排队、uptime 改探就绪、备份的空间与体积守护、FTS5 trigram 搜索索引（老 SQLite 自动跳过）、缓存 TTL 抖动、下载限速与 `MemoryHigh`、前端重试加抖动 | 已提交 PR |
 | 17 | `feature/ux-mobile` | 入场上手：俯冲方向改为「相机→被点的星」、落点改按新星系自身取景（`frameSystem`/`panelBias`，桌面让出 338px 侧栏）、落地后刚体归零不跳帧、标签阈值随系统尺寸放大；手机端星系页头部压成单行、信息卡改成可收起的底部 sheet、触控目标 44/48/54px；俯冲收敛（停 15 单位、40° 视场、遮罩 0.42、两端缓动，换场景那帧无尺度跳变）与星名亚像素＋迟滞定位 | 已提交 PR |
+| 18 | `feature/responsibility` | P1a 责任骨架（PR 1）：`0006_responsibility` 给 `users`/`nodes`/`spaces` 加责任列并回填，新建 `account_bindings`/`api_tokens`/`moderation_events`/`reports` 四张表；O(1) `ADD COLUMN`，顺带修掉 0001/0002 重复声明索引导致的表重建崩溃 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -70,6 +71,7 @@ api/views.py                     路由与响应，含静态预览、并发闸�
 api/migrations/0002_space_indexes.py  --fake-initial 跳过的索引，改用幂等迁移补齐
 api/migrations/0003_performance_indexes.py 热点查询索引（接管后真实执行）
 api/migrations/0005_search_indexes.py      FTS5 trigram 搜索索引与触发器（不支持时跳过，搜索退回 LIKE）
+api/migrations/0006_responsibility.py      责任骨架：users/nodes/spaces 责任列 + 回填，四张审计/绑定/令牌/举报表
 api/readiness.py                 就绪探针：库可写、迁移补齐、磁盘余量、上传目录、Redis
 api/request_log.py               每个请求一行结构化 JSON（隐私：不含查询串/Cookie/正文）
 api/tools.py                     只读运维面板（HTMX + Alpine）
@@ -141,6 +143,12 @@ Django 自己的 `django_migrations` 记录表。切换前请先备份 `/var/lib
 旧库已有等价索引（旧 DDL 的 `UNIQUE(owner_id,legacy_key)` 落成 sqlite_autoindex）就跳过，
 缺了就建。少了这个唯一索引，所有 `ON CONFLICT(owner_id, legacy_key)` 写入会直接失败，
 这也是接管后要跑 `migrate` 而不只是 `--fake-initial` 的原因。
+
+`--fake-initial` 只作用于 0001，所以 **0006 在线上会真实执行**：给 `users`/`nodes`/
+`spaces` 加责任列（`role`/`status`/`account_kind`/`ai_generated` 用
+`ALTER TABLE ... ADD COLUMN ... NOT NULL DEFAULT`，O(1)、不重建表）、建四张新表，并把
+现有内容回填成各自的 owner。迁移前请务必先 `deploy/backup.sh`；它可逆
+（`migrate api 0005` 会删列删表），但回填数据本身不会复原。
 
 ## SECRET_KEY
 

@@ -13,7 +13,7 @@ This migration is idempotent: it inspects the real indexes first and skips an
 equivalent one that the legacy DDL already created, so it is correct for a
 fresh database, an adopted database and a database that ran it before.
 """
-from django.db import migrations, models
+from django.db import migrations
 
 OWNER_LEGACY = ("owner_id", "legacy_key")
 PARENT = ("parent_id",)
@@ -50,20 +50,18 @@ class Migration(migrations.Migration):
     dependencies = [("api", "0001_initial")]
 
     operations = [
+        # 0001_initial already declares both objects in the project state; this
+        # migration only has to touch SQLite (a faked 0001 skipped the real
+        # CREATE INDEX).  Declaring them a second time in state_operations made
+        # the model state hold two identical indexes, so any later schema
+        # rebuild of "spaces" ran CREATE INDEX spaces_parent twice and died
+        # with "index spaces_parent already exists" -- exactly what adding the
+        # 0006 columns hit.  State stays as 0001 left it, which agrees for a
+        # fresh database, an adopted database and one that already ran this.
         migrations.SeparateDatabaseAndState(
             database_operations=[
                 migrations.RunPython(create_indexes, migrations.RunPython.noop),
             ],
-            state_operations=[
-                migrations.AddIndex(
-                    model_name="space",
-                    index=models.Index(fields=["parent"], name="spaces_parent"),
-                ),
-                migrations.AddConstraint(
-                    model_name="space",
-                    constraint=models.UniqueConstraint(fields=("owner", "legacy_key"),
-                                                       name="spaces_owner_legacy_key"),
-                ),
-            ],
+            state_operations=[],
         ),
     ]
