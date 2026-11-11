@@ -5,7 +5,7 @@ import {
   normalizeView, parseStoredView, urlView, preferredView, viewControls, listSummary, scopeSummary, cardLabel, mySeat,
   draftPayload, draftIsEmpty, readDraft, draftNotice,
   DIVE_MS, EMERGE_MS, DIVE_FOV, DIVE_VEIL, BLINK_MS,
-  easeInCubic, easeOutCubic, divePlan, diveFrame,
+  easeInCubic, easeOutCubic, easeInOutCubic, divePlan, diveFrame, DIVE_DISTANCE,
   SYSTEM_MIN_DISTANCE, SYSTEM_MAX_DISTANCE, constellationExtent, systemFraming, revealDistance,
   PANEL_MAX_BIAS, panelBias, frameSystem,
 } from '../dist/view-state.js';
@@ -180,6 +180,29 @@ test('the veil only brightens on the way in and only clears on the way out', () 
     assert.ok(frame.veil <= previous, 'the reveal clears monotonically');
     previous = frame.veil;
   }
+});
+
+test('the fall decelerates into the star instead of slamming into it', () => {
+  const plan = divePlan({ hasOrigin: true });
+  const late = diveFrame({ elapsed: DIVE_MS * 0.9, plan });
+  // easeInCubic was at 0.73 here: the camera was still at full speed one frame
+  // before the swap, which is what made the arrival flash.
+  assert.ok(late.eased > 0.95, 'almost the whole approach is spent before the last tenth');
+  assert.equal(diveFrame({ elapsed: DIVE_MS * 0.5, plan }).eased, 0.5, 'the curve is symmetric');
+  assert.equal(easeInOutCubic(0), 0);
+  assert.equal(easeInOutCubic(1), 1);
+  assert.equal(easeInOutCubic(-1), 0);
+  assert.equal(easeInOutCubic(undefined), 0);
+});
+
+test('the arrival stays a wash, not a flash', () => {
+  // At 6.5 units, with a 34 degree lens and a 0.55 wash, the additive halo of
+  // the star covered the whole viewport for the last few frames.
+  assert.ok(DIVE_DISTANCE >= 12, 'the fall stops far enough out that the halo is not the screen');
+  assert.ok(DIVE_FOV >= 38, 'the lens narrows gently');
+  assert.ok(DIVE_VEIL <= 0.45, 'the wash stays a wash');
+  const plan = divePlan({ hasOrigin: true });
+  assert.equal(diveFrame({ elapsed: DIVE_MS, plan }).veil, DIVE_VEIL, 'and still peaks at the swap');
 });
 
 test('reduced motion swaps the scene without any of it', () => {

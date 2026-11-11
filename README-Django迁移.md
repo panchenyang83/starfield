@@ -32,7 +32,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 14 | `feature/abuse-quota` | 应用层配额（search 40/min、gallery 120/min，只在 Redis 可用时计数）+ fail2ban 两个 jail（429 洪泛、401 撞库）+ Cloudflare realip 文档与「被打的时候」运维小节 | 已提交 PR（#21） |
 | 15 | `feature/runtime-cve` | 运行时 CVE 基线表（Python / Django / pip / Node / PHP / Tomcat / Java / Go / Rust / .NET / LiteLLM / nginx，按 used/dev/unused 标注本项目是否使用）与只读体检脚本，装机时自动跑一次 | 已提交 PR（#22） |
 | 16 | `feature/stability` | 稳定性加固：容量单一来源（闸门槽数与 workers×threads 对齐）、探针不排队、uptime 改探就绪、备份的空间与体积守护、FTS5 trigram 搜索索引（老 SQLite 自动跳过）、缓存 TTL 抖动、下载限速与 `MemoryHigh`、前端重试加抖动 | 已提交 PR |
-| 17 | `feature/ux-mobile` | 入场上手：俯冲方向改为「相机→被点的星」、落点改按新星系自身取景（`frameSystem`/`panelBias`，桌面让出 338px 侧栏）、落地后刚体归零不跳帧、标签阈值随系统尺寸放大；手机端星系页头部压成单行、信息卡改成可收起的底部 sheet、触控目标 44/48/54px | 已提交 PR |
+| 17 | `feature/ux-mobile` | 入场上手：俯冲方向改为「相机→被点的星」、落点改按新星系自身取景（`frameSystem`/`panelBias`，桌面让出 338px 侧栏）、落地后刚体归零不跳帧、标签阈值随系统尺寸放大；手机端星系页头部压成单行、信息卡改成可收起的底部 sheet、触控目标 44/48/54px；俯冲收敛（停 15 单位、40° 视场、遮罩 0.42、两端缓动，换场景那帧无尺度跳变）与星名亚像素＋迟滞定位 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -571,20 +571,28 @@ Django 只提供 `/api`。把 SPA 改成 Django 模板会丢掉离线可用、�
 进入星系时镜头不再一帧硬切：`dist/view-state.js` 里的纯函数算出时间轴，
 `dist/scene.js` 的 `transition()` 在既有 RAF 里分两段执行——
 
-- 俯冲 620 ms（`easeInCubic`）：`approach = 目标星位置 − 相机位置` 归一化后就是这条视线，
-  镜头沿它冲到目标星**近侧** 6.5（`DIVE_DISTANCE`）处，FOV 43°→34°，径向光晕升到 0.55。
-  早期版本用的是「世界中心→相机」当方向，相机于是绕到星的另一侧，观感像平移到星上；
+- 俯冲 760 ms（`easeInOutCubic`，两端都缓）：`approach = 目标星位置 − 相机位置` 归一化后就是
+  这条视线，镜头沿它冲到目标星**近侧** 15（`DIVE_DISTANCE`）处，FOV 43°→40°，径向光晕升
+  到 0.42。早期版本用的是「世界中心→相机」当方向，相机于是绕到星的另一侧，观感像平移到
+  星上；后来停在 6.5、34°、0.55 又太刺眼：光晕贴片宽 4.2–6.3 单位，而 6.5 处 34° 视场只有
+  约 4 单位高，加法混合的光晕铺满整屏，最后几帧就是一片白。停 15、40° 视场高约 10.9 单位，
+  光晕占 38%–58% 高度；
 - 在遮罩最亮的那一帧替换场景（`setNodes` + `setFilter` 仍是同步的，但已经看不见）；
-- 缓出 900 ms（`easeOutCubic`）**到这颗星系自己的取景位**，而不是世界总览：`frameSystem()`
+- 缓出 900 ms（`easeInOutCubic`）**到这颗星系自己的取景位**，而不是世界总览：`frameSystem()`
   按星座半径算出「整片星系恰好入画」的距离（外圈星不裁切），`panelBias()` 再把系统中心
   推到侧栏让出后的可视区中心——桌面 `enterMap` 传 `frame:{panel:338}`，手机传 0；
-  起点距离取 `min(落点×0.96, max(extent×1.35, 落点×0.62))`，让星系从近处「长」到画框里；
+  起点不再另算：有俯冲时就用俯冲终点（15，和新组同一坐标空间），镜头接着往下落再拉开，
+  所以换场景那一帧没有尺度跳变；只有路线直开（没有起点坐标）时才取 `落点×1.06` 起步；
 - 落地时 `settleFrame()` 把相机、目标点与 content 一起平移回原点（刚体变换，不跳帧）；
 - 没有起点坐标时只闪一段 260 ms 的遮罩；`prefers-reduced-motion: reduce` 时整段跳过
   （CSS 也隐藏遮罩）。
 
 标签阈值也跟着系统尺寸走：`updateLabels()` 用 `labelReach = max(78, framed × 1.15)`，
 所以大星系入场后星名照样可读；`focusNode()` 在星系内最多拉近到 43/48（不再一律 43）。
+星名原来会「一卡一卡」：`translate3d` 的值取整到整像素，星系慢转时每帧跳一格；同时越界与
+遮挡判定每帧硬切换，边界上的名字反复闪现。现在位置写到 0.01px（`subpixel()`），并给可见性
+加了迟滞——已显示的要更窄的遮挡才算被压掉（`slack = -6`、`reach + 8`），未显示的要更大空隙
+才出现（`slack = +6`），`opacity` 过渡 0.22 s。
 `frameSystem` 顺带修了 `systemFraming()` 的旧 bug：它把 `fill` 乘进了距离（应为除），
 外圈星会超出画框约 8%。
 

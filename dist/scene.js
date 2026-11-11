@@ -1,6 +1,6 @@
 import * as THREE from './vendor/three.module.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
-import { DIVE_DISTANCE, constellationExtent, divePlan, easeInCubic, easeOutCubic, frameSystem, panelBias, systemFraming } from './view-state.js';
+import { DIVE_DISTANCE, constellationExtent, divePlan, easeInOutCubic, easeOutCubic, frameSystem, panelBias, systemFraming } from './view-state.js';
 
 const TAU = Math.PI * 2;
 const VOID = 0x050810;
@@ -402,7 +402,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       const label = document.createElement('div');
       label.className = 'scene-label node-label';
       label.textContent = node.name;
-      label.style.cssText = 'position:absolute;left:0;top:0;white-space:nowrap;pointer-events:none;color:#acbbcf;font:11px -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:1px;text-shadow:0 1px 9px #050810,0 0 12px #050810;will-change:transform;transition:color .2s;';
+      label.style.cssText = 'position:absolute;left:0;top:0;white-space:nowrap;pointer-events:none;color:#acbbcf;font:11px -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:1px;text-shadow:0 1px 9px #050810,0 0 12px #050810;will-change:transform;transition:color .2s,opacity .22s;';
       labelLayer.append(label);
       const clusterIndex = clusterCounts.get(node.cluster) || 0;
       clusterCounts.set(node.cluster, clusterIndex + 1);
@@ -561,7 +561,11 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       if (right.lengthSq() < 1e-6) right.set(1, 0, 0);
       right.normalize().multiplyScalar(view.offset);
       const target = centre.clone().add(right);
-      const bloom = Math.min(view.distance * 0.96, Math.max(extent * 1.35, view.distance * 0.62));
+      // When the reader fell in, the reveal simply continues the fall: it
+      // starts where the dive stopped, so the new constellation fills the view
+      // and settles into its frame with no jump in scale. A route-led entry has
+      // no fall to continue, so it starts just outside the resting frame.
+      const bloom = hasOrigin ? DIVE_DISTANCE : view.distance * 1.06;
       return {
         target,
         position: target.clone().add(back.clone().multiplyScalar(view.distance)),
@@ -599,7 +603,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       : camera.position.clone();
     animateCamera(centre, position, {
       duration: config.diveMs,
-      ease: easeInCubic,
+      ease: easeInOutCubic,
       fov: config.fov,
       fromVeil: 0,
       toVeil: config.veil,
@@ -618,14 +622,15 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
           return;
         }
         const view = framedView();
-        // Start the bloom inside the resting frame so the constellation grows
-        // out of the star instead of merely fading in.
+        // The reveal picks up exactly where the fall stopped, so the new
+        // constellation is seen from inside and then drawn back to its frame.
+        // Easing both ends keeps the pull-out from starting at full speed.
         controls.target.copy(view.target);
         camera.position.copy(view.bloom);
         controls.update();
         animateCamera(view.target, view.position, {
           duration: config.emergeMs,
-          ease: easeOutCubic,
+          ease: easeInOutCubic,
           fov: 43,
           fromVeil: config.veil,
           toVeil: 0,
@@ -648,6 +653,11 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     return { x: (projected.x * 0.5 + 0.5) * width, y: (-projected.y * 0.5 + 0.5) * height, visible: projected.z > -1 && projected.z < 1 && projected.x > -1.1 && projected.x < 1.1 && projected.y > -1.1 && projected.y < 1.1 };
   }
 
+  // Labels that are snapped to whole pixels step one pixel at a time while a
+  // galaxy turns slowly, and the eye reads that as a stutter. Sub-pixel values
+  // let the compositor interpolate it away.
+  const subpixel = (value) => Math.round(value * 100) / 100;
+
   function updateLabels() {
     const cameraDistance = camera.position.distanceTo(controls.target);
     // A framed galaxy rests further out than the world does, so its labels get
@@ -659,7 +669,7 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
     for (const { label, position, cluster } of clusterLabels) {
       const point = project(position);
       const active = filterIds === null || records.some((record) => record.node.cluster === cluster.id && record.active);
-      label.style.transform = `translate3d(${Math.round(point.x)}px,${Math.round(point.y)}px,0)`;
+      label.style.transform = `translate3d(${subpixel(point.x)}px,${subpixel(point.y)}px,0)`;
       label.style.opacity = point.visible ? String(clusterOpacity * (active ? 1 : 0.2)) : '0';
     }
     const ordered = [...records].sort((a, b) => {
@@ -671,18 +681,25 @@ export function createUniverse(container, { nodes = [], clusters = [], onSelect 
       record.screen = point;
       const important = record.node.id === selectedId || record === hovered;
       worldScratch.copy(record.position).add(content.position);
-      const near = cameraDistance < labelReach && camera.position.distanceTo(worldScratch) < labelReach + 22;
+      // Hysteresis. A label that is already drawn only gives way once something
+      // overlaps it properly, and a hidden one needs extra clearance before it
+      // is shown, so labels stop blinking on and off while the camera turns.
+      const shown = record.labelShown === true;
+      const slack = shown ? -6 : 6;
+      const reach = shown ? labelReach + 8 : labelReach;
+      const near = cameraDistance < reach && camera.position.distanceTo(worldScratch) < reach + 22;
       const showAtOverview = width > 800 && (record.clusterIndex === 0 || record.clusterIndex === 3);
       let visible = point.visible && record.active && (important || near || showAtOverview);
       const labelWidth = Math.max(String(record.node.name).length * 12, 48);
       const x = point.x + 12;
       const y = point.y + 10;
       if (visible && !important) {
-        if (x < 8 || x + labelWidth > width - 12 || y < 90 || y > height - (systemMode && width <= 700 ? 96 : 65)) visible = false;
-        if (occupied.some((box) => x < box.x + box.w && x + labelWidth > box.x && y < box.y + 27 && y + 20 > box.y)) visible = false;
+        if (x < 8 + slack || x + labelWidth > width - 12 - slack || y < 90 + slack || y > height - (systemMode && width <= 700 ? 96 : 65) - slack) visible = false;
+        if (occupied.some((box) => x + slack < box.x + box.w && x + labelWidth - slack > box.x && y + slack < box.y + 27 && y + 20 - slack > box.y)) visible = false;
       }
       if (visible) occupied.push({ x: x - 10, y: y - 6, w: labelWidth + 24 });
-      record.label.style.transform = `translate3d(${Math.round(x)}px,${Math.round(y)}px,0)`;
+      record.labelShown = visible;
+      record.label.style.transform = `translate3d(${subpixel(x)}px,${subpixel(y)}px,0)`;
       record.label.style.opacity = visible ? String(important ? 1 : near ? 0.64 : 0.48) : '0';
       record.label.style.color = important ? '#eef5ff' : '#acbbcf';
     }

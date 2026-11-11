@@ -169,11 +169,16 @@ export function draftNotice(draft = {}) {
 // merely drifted back out of a constellation that had already been replaced.
 // The transition is two segments: accelerate into the star, swap the scene at
 // the closest frame behind a light veil, then ease out of the new one.
-export const DIVE_MS = 620;
+// The fall stops well short of the star on purpose. A star's halo sprite is a
+// few units wide and drawn with additive blending, so at 6.5 units the glow
+// covered the whole viewport and the last frames read as a white flash. Stopping
+// further out keeps the star a large disc instead of the entire screen, and the
+// wash below is weaker for the same reason.
+export const DIVE_MS = 760;
 export const EMERGE_MS = 900;
-export const DIVE_DISTANCE = 6.5;
-export const DIVE_FOV = 34;
-export const DIVE_VEIL = 0.55;
+export const DIVE_DISTANCE = 15;
+export const DIVE_FOV = 40;
+export const DIVE_VEIL = 0.42;
 export const BLINK_MS = 260;
 
 const unit = value => Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
@@ -185,6 +190,14 @@ export function easeInCubic(t) {
 export function easeOutCubic(t) {
   const value = unit(t);
   return 1 - (1 - value) * (1 - value) * (1 - value);
+}
+// The dive used to accelerate the whole way in, so the camera hit the star at
+// full speed and the frame before the swap looked like a flash. Easing both ends
+// makes it land instead of slam. easeInCubic stays exported for the tests that
+// document the old curve and for anyone reusing it elsewhere.
+export function easeInOutCubic(t) {
+  const value = unit(t);
+  return value < 0.5 ? 4 * value * value * value : 1 - Math.pow(-2 * value + 2, 3) / 2;
 }
 
 // No origin means the space was opened by a route (a shared link or a page
@@ -205,7 +218,7 @@ export function diveFrame({ elapsed = 0, plan = {} } = {}) {
   const time = Math.max(0, elapsed);
   if (time < diveMs) {
     const t = diveMs > 0 ? time / diveMs : 1;
-    const eased = easeInCubic(t);
+    const eased = easeInOutCubic(t);
     return { phase: 'dive', t, eased, veil: veil * eased, fov: 43 + (fov - 43) * eased };
   }
   const span = Math.max(emergeMs, 1);

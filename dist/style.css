@@ -131,6 +131,6 @@ body.list-view #universe,body.list-view .vignette,body.list-view .map-caption,bo
 /* The dive between the world map and one constellation: a light wash that
    hides the frame where one scene is replaced by another. Its opacity is
    driven by scene.js from the dive timeline, never by a CSS transition. */
-.dive-veil{position:fixed;inset:0;z-index:6;pointer-events:none;opacity:0;background:radial-gradient(circle at 50% 46%,rgba(226,240,255,.95),rgba(126,170,255,.34) 40%,rgba(5,8,16,0) 74%)}
+.dive-veil{position:fixed;inset:0;z-index:6;pointer-events:none;opacity:0;background:radial-gradient(circle at 50% 46%,rgba(222,236,255,.82),rgba(110,150,225,.24) 44%,rgba(5,8,16,0) 80%)}
 @media (prefers-reduced-motion: reduce){.dive-veil{display:none}}
 

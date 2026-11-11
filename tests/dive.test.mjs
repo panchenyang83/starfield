@@ -49,8 +49,21 @@ test('the label layer, the bridges and the selection ring follow the group', () 
 
 test('labels survive the longer camera distance of a framed system', () => {
   assert.match(scene, /const labelReach = systemMode \? Math\.max\(78, framed \* 1\.15\) : 78;/);
-  assert.match(scene, /const near = cameraDistance < labelReach &&/);
+  assert.match(scene, /const near = cameraDistance < reach && camera\.position\.distanceTo\(worldScratch\) < reach \+ 22;/);
   assert.match(scene, /height - \(systemMode && width <= 700 \? 96 : 65\)/);
+});
+
+test('labels move by sub-pixel amounts and remember whether they are drawn', () => {
+  // Rounding to whole pixels made a turning galaxy look like it stuttered.
+  assert.match(scene, /const subpixel = \(value\) => Math\.round\(value \* 100\) \/ 100;/);
+  assert.match(scene, /translate3d\(\$\{subpixel\(x\)\}px,\$\{subpixel\(y\)\}px,0\)/);
+  assert.match(scene, /translate3d\(\$\{subpixel\(point\.x\)\}px,\$\{subpixel\(point\.y\)\}px,0\)/);
+  assert.doesNotMatch(scene, /translate3d\(\$\{Math\.round\(/, 'no label is snapped to a pixel grid');
+  // Hysteresis: shown labels keep more room, hidden ones need extra clearance.
+  assert.match(scene, /const shown = record\.labelShown === true;/);
+  assert.match(scene, /const slack = shown \? -6 : 6;/);
+  assert.match(scene, /const reach = shown \? labelReach \+ 8 : labelReach;/);
+  assert.match(scene, /record\.labelShown = visible;/);
 });
 
 test('tapping a star inside a system stays inside that system frame', () => {
