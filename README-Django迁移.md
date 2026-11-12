@@ -36,6 +36,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 18 | `feature/responsibility` | P1a 责任骨架（PR 1）：`0006_responsibility` 给 `users`/`nodes`/`spaces` 加责任列并回填，新建 `account_bindings`/`api_tokens`/`moderation_events`/`reports` 四张表；O(1) `ADD COLUMN`，顺带修掉 0001/0002 重复声明索引导致的表重建崩溃 | 已提交 PR |
 | 18b | `feature/responsibility` | P1a 责任接线（PR 2）：写路径记录 principal（`nodes`/`spaces` 的 `responsible_user_id`）；停用只拦写不拦读且连坐其 agent；会话缓存带责任字段并把键前缀升到 `sess2:` | 已提交 PR |
 | 18c | `feature/responsibility-tokens` | P1a 令牌与处置（PR 3）：`api/tokens.py` 与 Bearer 认证（`read`/`write` 作用域、Cookie 优先、Bearer 免 CSRF/Origin）；`suspend_account`/`issue_token`/`revoke_token` 三个命令与 `moderation_events` 审计；停用即吊销该人及其 agent 的全部令牌 | 已提交 PR |
+| 18d | `feature/reports-verify` | P1a 举报入口（PR 4）与上机自检：`POST /api/reports`（只报看得见的目标、5 次/小时、重复 409、72 小时 SLA）与 `manage.py list_reports` 处置队列；停用账号自动关闭针对该人的 open 举报；`deploy/verify_deployment.sh` 只读自检；`deploy/RUNBOOK.md` 增补令牌、停用、上机验证三节 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -212,7 +213,35 @@ $ curl -X PUT -H "Authorization: Bearer sf_..." -H "Content-Type: application/js
 - `python manage.py revoke_token --token sf_...` 或 `--username alice` 吊销单个/整账号；
   已吊销的再吊销会报“no token matches that value”，不会假装成功。
 - 同一请求带两条 `Authorization` 头按重复信封头处理（`400 invalid_body`）。
-- 未做（后续 PR）：`/api/reports` 举报入口、处置的 Web UI 与通知。
+- 未做（后续 PR）：处置的 Web UI 与通知。举报入口见下一节。
+
+### 举报入口（阶段 18d）
+
+现在有一个入口，让看见问题的人把它记下来；**队列是命令行**，不是后台网站：
+
+```console
+$ python manage.py list_reports                    # 默认只看 open，最多 50 条
+$ python manage.py list_reports --state all --limit 200
+$ python manage.py suspend_account <用户名> --reason "垃圾内容，已核实"
+```
+
+- `POST /api/reports`，body `{"targetType":"space|user|node","targetId":"...","reason":"..."}`；
+  成功 `201 {"report":{"id","targetType","targetId","state","createdAt"}}`，
+  `sla_due_at` 在库里是 `created_at + 72h`（不回头告诉举报人，避免被当成处理承诺）。
+- 只能报**自己看得见**的目标：空间走 `spaces.allowed()`，看不见就是 `404 not_found`，
+  这条 404 同时也是防探测；节点与账号只校验存在（id 不可猜）。
+- 原因 strip 后 1–1000 字符；`targetType` 或 id 形状不对都是 `400 invalid_body`；
+  同一目标同一人已有 open 举报是 `409 duplicate`，举报被处理后可以再报。
+- 每人 5 次/小时（`apply_rate_limit`，第 6 次 `429` 带 `Retry-After`）。配额在可见性与
+  查重之前计数，所以 404/409 的尝试也消耗额度——这与保存、登录的语义一致。
+- 举报是写操作：停用账号 `403 suspended`；匿名 `401 session`；`read` 令牌 `403 scope`。
+- `suspend_account` 会顺手把 `target_type='user'` 且指向该人及其 agent 的 open 举报
+  标成 `resolved / resolution='suspended'`，队列里不会留着已经处理过的行。
+  指向其节点/空间的举报**不会**自动关闭（最窄解释：举报的是内容，不是人）。
+- 已知限制：`reports` 表没有 `(reporter, target, state)` 唯一索引，查重是事务内
+  check-then-insert。SQLite 写串行下不会重复；换成 Postgres 之前要补一条部分唯一索引。
+- `list_reports` 打码举报人（`al*****`）、压平换行、截断 60 字符，因为队列经常被粘贴到
+  工单或聊天里；它不提供分页与总数，超过 `--limit` 的部分靠 `--state` 收窄。
 
 ## SECRET_KEY
 
@@ -966,6 +995,34 @@ manifest 与上传快照：
 再加装单元；注意旧 `deploy/install.sh` 生成的 `/opt/starfield/current` 只含 `backend/`，
 发布目录里必须同时有 `manage.py`、`starfield/`、`api/`、`templates/`。
 
+### 6. 上机自检（`deploy/verify_deployment.sh`）
+
+切换完成后跑一次只读体检。它**不改系统、不重启服务、不联网**，逐项打 `PASS` / `WARN` / `FAIL`，
+只有出现 `FAIL` 才 `exit 1`：
+
+```console
+$ sudo deploy/verify_deployment.sh
+$ STARFIELD_PORT=8091 STARFIELD_SITE=star.wmmath.xin sudo -u starfield deploy/verify_deployment.sh
+$ sudo STARFIELD_PREFIX=/opt/starfield deploy/verify_deployment.sh   # 非默认布局时
+```
+
+| 检查 | 判级 | 说明 |
+| --- | --- | --- |
+| `systemctl is-active starfield-django` | FAIL | 服务没在跑，后面几项都无从谈起 |
+| `systemctl is-active redis-starfield` | WARN | `--with-redis` 是可选的，没装时闸门退化为进程内计数 |
+| `starfield-backup.timer` / `starfield-maintain.timer` is-enabled | FAIL | 没启用等于没有备份 |
+| `GET /api/health` 里 `"ok":true` | FAIL | 进程活着但自检没过 |
+| `GET /api/readyz` 200 / 503 | WARN（503） | 503 会打印 `detail`（哪一项 down），停机窗口里刷到 503 不算部署失败 |
+| `manage.py showmigrations --plan` 有未应用 | FAIL | 第一个写请求就会 500，先 `migrate` |
+| `nginx -t`、片段 include、`/tools` 404、`limit_req_zone` | FAIL | 少一条边缘限流就是裸奔 |
+| 回环 `curl --resolve` 实测 `/tools` | FAIL | 只有配置写对不够，得真的 404 |
+| 备份最新一份年龄 > 26 小时 / 不存在 | WARN / FAIL | 备份到点没跑，先看 `starfield-backup.service` 日志 |
+| `backup.sh --verify` | FAIL | 哈希或 `integrity_check` 不过，这份备份不可用 |
+| journald 上限片段 | WARN | 没装就是默认无限增长 |
+
+它和 `deploy/RUNBOOK.md` 第 14 节是一对：脚本回答「现在哪里不对」，手册回答「接下来怎么做」、
+并给出了从最新备份恢复到一个临时目录再 `sqlite3` 打开核对的完整演练步骤。
+
 ## 回滚
 
     sudo systemctl disable --now starfield-django
@@ -1074,6 +1131,15 @@ starfield-maintain.timer`。
   合法但过期的 Cookie 不回退令牌（PUT 401 session）而畸形 Cookie 值被忽略、
   停用后 agent 旧令牌 401 且新令牌写 403 suspended 读 200、
   改密与登出用 Bearer 一律 403 session。
+- `tests/test_reports.py`：举报入口（阶段 18d）——匿名 401、成功 201 且库里落行并带 72 小时
+  `sla_due_at`、私有空间对他人 404（主人可报）、未知 user/node/space 404、原因空/超长/非字符串
+  400、`targetType`/`targetId` 非法 400、重复 409 且举报 `resolved` 后可再报、第 6 次 429 带
+  `Retry-After`、停用 403 suspended、`list_reports` 的打码/过滤/`--limit`，以及
+  `suspend_account` 会关闭指向被停用者的 open 举报。
+- `tests/test_deploy_kit.py`：上机自检脚本的静态断言——只读（不含 `restart`/`rm -rf`/写信方法）、
+  各项探测都在（health/readyz/迁移/备份/nginx/journald）、503 记 WARN 而不是 FAIL、环境变量可覆盖、
+  汇总行与退出码，并用 `bash -n` 真的解析一遍（沙箱禁用 shell 时 skip）；同时断言
+  `deploy/RUNBOOK.md` 第 12/13/14 节的关键命令还在。
 - `tests/test_search_django.py`：公开搜索的六条契约——空/全空格/超长 400、匿名能搜到公开
   星系、公开空间命中而私有空间与「私有链下的公开空间」都不命中、正文命中、`LIKE` 转义、
   非 GET 405。

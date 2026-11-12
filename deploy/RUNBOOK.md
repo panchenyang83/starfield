@@ -226,3 +226,117 @@ fail2ban-client set starfield-auth unbanip 203.0.113.9
 - 运行时版本基线：`deploy/runtime-baselines.tsv`，上机先跑 `sudo starfield-runtime-doctor`（见第 8 节）。
 - 已知与旧实现的差异：HTTP/1.0、JSON 无 `Content-Length`、重复的 `Origin`/`Content-Type`/`Content-Length` 被静默接受、`Server: StarfieldAPI`。详见 `README-Django迁移.md` 的「已知差异」。
 - 静态前端由 nginx 直接托管（`/var/www/starfield`），请求根本不经过 Django。
+
+## 12. 令牌（签发、吊销、过期）
+
+API 令牌给脚本、CI 和 agent 用，不要共用网页会话 cookie。数据库（`api_tokens`）只存 sha256 摘要，明文只在签发时出现一次。
+
+签发（明文只显示一次）：
+
+```bash
+cd /opt/starfield/current
+sudo -u starfield env STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3 \
+  /opt/starfield/venv/bin/python manage.py issue_token alice \
+  --scopes read,write --provider ci --days 90
+```
+
+输出 `token   sf_…`、`id`、`scopes`、`expires`（epoch 秒；`--days 0` 表示不过期）。立刻存进密码管理器：丢了找不回，只能吊销重发。
+
+用法：请求头 `Authorization: Bearer sf_…`。带 Bearer 的请求不校验 Origin/CSRF；`read` 只能读，写接口要 `write`，权限不够返回 403 `code=scope`。
+过期或被吊销：401 `code=token`「登录凭证无效，请重新登录。」；客户端不要重试旧 token，重新签发。
+
+吊销：
+
+```bash
+# 单个 token（泄露、笔记本丢失）
+sudo -u starfield env STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3 \
+  /opt/starfield/venv/bin/python manage.py revoke_token \
+  --token sf_… --reason "笔记本丢失" --operator ops
+
+# 按账号全吊销（离职、批量泄露）
+sudo -u starfield env STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3 \
+  /opt/starfield/venv/bin/python manage.py revoke_token \
+  --username alice --reason "离职" --operator ops
+```
+
+输出 `revoked N token(s)`；按账号重复吊销返回 0（幂等）。`--token` 找不到或已吊销会以 `no token matches that value` 退出——同样是幂等语义，不是故障。
+
+审计：`moderation_events` 记录 `revoke-token` / `suspend` / `reinstate`，最近 20 条这样看：
+
+```bash
+sqlite3 /var/lib/starfield/starfield.sqlite3 \
+  "select created_at, action, target, operator_user_id, reason from moderation_events order by created_at desc limit 20;"
+```
+
+字段：`id`、`actor_user_id`、`principal_user_id`、`action`、`target`、`reason`、`operator_user_id`、`created_at`。
+
+## 13. 停用账号（只拦写，不拦读）
+
+停用一个主体：主体本身 + 所有 `primary_user_id` 指向它的 agent 账号一起停用，并当场吊销这些账号手上的 API token。
+
+```bash
+cd /opt/starfield/current
+sudo -u starfield env STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3 \
+  /opt/starfield/venv/bin/python manage.py suspend_account alice \
+  --reason "spam" --operator ops
+```
+
+输出 `suspended N account(s); M token(s) revoked`，后面逐行是账号 id。
+
+语义（别把它当封号）：读接口完全不受影响；所有写接口在入口返回 403 `code=suspended`「该账号已被限制，请联系站点维护者。」。网页会话保留，所以恢复后不用重新登录；但已经吊销的 token 不会复活。
+
+验收（用该账号的 token）：读应 200，写应 403 `suspended`。
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' \
+  -H "Authorization: Bearer sf_…" http://127.0.0.1:8091/api/session
+curl -s -o /dev/null -w '%{http_code}\n' -X PUT \
+  -H "Authorization: Bearer sf_…" http://127.0.0.1:8091/api/me/node
+```
+
+恢复：
+
+```bash
+sudo -u starfield env STARFIELD_DATABASE=/var/lib/starfield/starfield.sqlite3 \
+  /opt/starfield/venv/bin/python manage.py suspend_account alice \
+  --reinstate --reason "误判" --operator ops
+```
+
+恢复只把 status 改回 `active`；token 仍是 revoked，agent/CI 需要重新 `issue_token`。审计同上，`action=suspend` / `reinstate`。
+
+## 14. 上机验证清单
+
+每次发布或大变更后，在服务器上跑（只读：不重启、不写文件）：
+
+```bash
+cd /opt/starfield/current
+sudo deploy/verify_deployment.sh; echo "exit=$?"
+```
+
+`exit=0` 表示没有 FAIL，`exit=1` 表示至少一项 FAIL。逐条读输出：
+
+- `unit/starfield-django` 必须 `active`；`unit/redis-starfield` 不 active 只是 WARN（可选层，闸门退回进程内）；两个 timer 必须 enabled，否则重启后不再备份/维护。
+- `http/health` 必须返回 ok；`http/readyz` 200 正常；503 说明核心依赖坏了（看 `checks.database` / `migrations` / `disk`），WARN 里会带 detail（只有回环直连拿得到）。
+- `django/migrations`：出现未应用迁移即 FAIL，先 `manage.py migrate` 再重跑。
+- `backup/newest`：最新一份超过 26h 是 WARN；`backup/verify` 失败是 FAIL——这份备份不可用于恢复，先手工跑一次 `deploy/backup.sh` 并查 timer。
+- `nginx/*` 与 `http/tools`：snippet 已 include、`starfield_api` 限流 zone 在、公网 `/tools` 返回 404；`nginx -t` 失败直接 FAIL。
+- `journald/cap`：`/etc/systemd/journald.conf.d/starfield.conf` 缺失或没有上限是 WARN。
+- 默认路径可用 `STARFIELD_PREFIX`、`STARFIELD_DATABASE`、`STARFIELD_BACKUP_DIR`、`STARFIELD_PORT` 覆盖。
+- WARN 不参与退出码：值当看一眼，但不该成为回滚理由。
+
+备份恢复演练（每季度一次，绝不覆盖线上库）：
+
+```bash
+# 1) 校验最新一份：哈希 + PRAGMA integrity_check
+sudo -u starfield /opt/starfield/current/deploy/backup.sh --verify
+
+# 2) 复制到临时目录再打开核对
+tmp=$(mktemp -d)
+sudo install -m 0600 /var/backups/starfield/starfield-<stamp>.sqlite3 "$tmp/restore.sqlite3"
+sudo sqlite3 "$tmp/restore.sqlite3" "pragma integrity_check; select count(*) from users; select count(*) from nodes;"
+
+# 3) 核对完清理
+sudo rm -rf "$tmp"
+```
+
+正式恢复步骤见第 4 节；恢复后务必再跑一次 `deploy/verify_deployment.sh`。

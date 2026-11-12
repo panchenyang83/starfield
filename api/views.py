@@ -22,6 +22,7 @@ from . import edges as edge_service
 from . import files as file_service
 from . import gallery as gallery_service
 from . import readiness
+from . import reports as report_service
 from . import responsibility
 from . import search as search_service
 from . import service
@@ -206,7 +207,7 @@ def node(request, node_id):
 
 WRITES = {("POST", "auth/register"): register, ("POST", "auth/login"): login,
           ("POST", "auth/logout"): logout, ("POST", "auth/password"): change_password,
-          ("PUT", "me/node"): save_node}
+          ("PUT", "me/node"): save_node, ("POST", "reports"): report_service.create}
 
 
 def file_download(target, record):
