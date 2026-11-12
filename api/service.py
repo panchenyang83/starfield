@@ -16,14 +16,28 @@ from django.db.models import Case, F, Value, When
 from starfield import cache
 
 from . import limits
-from .models import DeletedNode, Node, RateLimit, Session, Space, User
+from .models import (ApiToken, DeletedNode, ModerationEvent, Node, RateLimit,
+                     Session, Space, User)
 from .responsibility import responsible_id as responsible_user_id
 from .security import APIError, SESSION_SECONDS, new_token
 from .validation import canonical_node, summary
 
 
 def public_user(user):
-    return {"id": user.id, "username": user.username} if user else None
+    """The public shape, for a session User or the dictionary the token path returns."""
+    if not user:
+        return None
+    if isinstance(user, dict):
+        return {"id": user["id"], "username": user["username"]}
+    return {"id": user.id, "username": user.username}
+
+
+def user_dict(user):
+    """The dictionary shape the request layer and the session cache speak."""
+    return {"id": user.id, "username": user.username,
+            "password_hash": user.password_hash,
+            "primary_user_id": user.primary_user_id,
+            "status": user.status, "account_kind": user.account_kind}
 
 
 # Bumped when the cached session grew responsibility fields: an entry written
@@ -68,12 +82,7 @@ def session_user(token):
 
 def current_user(token):
     user = session_user(token)
-    if user is None:
-        return None
-    return {"id": user.id, "username": user.username,
-            "password_hash": user.password_hash,
-            "primary_user_id": user.primary_user_id,
-            "status": user.status, "account_kind": user.account_kind}
+    return user_dict(user) if user is not None else None
 
 
 def node_data(user_id):
@@ -174,21 +183,29 @@ def change_password(token, old_hash, new_hash):
     return new
 
 
-def save_node(token, node, revision):
+def _actor(actor):
+    """A verified identity: a user dict, or a session token for older callers."""
+    if isinstance(actor, dict):
+        return actor
+    user = session_user(actor)
+    return None if user is None else user_dict(user)
+
+
+def save_node(actor, node, revision):
     with transaction.atomic():
-        user = session_user(token)
+        user = _actor(actor)
         if user is None:
             raise APIError(401, "session", "登录已失效，请重新登录。")
-        row = Node.objects.filter(user_id=user.id).values_list("revision", flat=True).first()
+        row = Node.objects.filter(user_id=user["id"]).values_list("revision", flat=True).first()
         if (row is not None and row != revision) or (row is None and revision is not None):
             raise APIError(409, "conflict", "星系已在其他页面更新，请刷新后再修改。")
-        deleted = DeletedNode.objects.filter(user_id=user.id).values_list("revision", flat=True).first()
+        deleted = DeletedNode.objects.filter(user_id=user["id"]).values_list("revision", flat=True).first()
         base = row if row is not None else (deleted if deleted is not None else 0)
-        output = canonical_node(node, {"id": user.id, "username": user.username}, base + 1)
+        output = canonical_node(node, {"id": user["id"], "username": user["username"]}, base + 1)
         # The row records who answers for the content, which is the principal
         # rather than the actor: an agent's writes belong to its owner.
         Node.objects.update_or_create(
-            user_id=user.id,
+            user_id=user["id"],
             defaults={"node_id": output["id"], "revision": output["revision"],
                       "data": json.dumps(output, ensure_ascii=False),
                       "summary_data": json.dumps(summary(output), ensure_ascii=False),
@@ -196,7 +213,7 @@ def save_node(token, node, revision):
                       "updated_at": int(time.time())})
     # Bump after the commit: a reader that saw the old row must not be able to
     # publish it under the new generation.
-    cache.bump("node:" + str(user.id))
+    cache.bump("node:" + str(user["id"]))
     return output
 
 
@@ -349,3 +366,35 @@ def filter_node(node, viewer):
     if node is None or (viewer is not None and node.get("ownerId") == viewer):
         return node
     return filter_nodes([node], viewer)[0]
+
+def suspend_principal(principal_id, reason="", operator=None, suspend=True):
+    """Stop (or restore) one person and every agent working under them.
+
+    Reads keep working: only writes are gated, so a person can still look at
+    their own content and ask for a review.  Tokens are revoked on suspension
+    because a script has no browser session to expire; sessions are kept so
+    reinstatement needs no re-login.
+    """
+    if not principal_id:
+        raise ValueError("suspend_principal() needs a principal id")
+    now = int(time.time())
+    with transaction.atomic():
+        accounts = list(User.objects.filter(primary_user_id=principal_id)
+                        .values_list("id", flat=True))
+        if User.objects.filter(id=principal_id).exists():
+            accounts.append(principal_id)
+        if not accounts:
+            raise ValueError("no such account")
+        User.objects.filter(id__in=accounts).update(
+            status="suspended" if suspend else "active")
+        revoked = 0
+        if suspend:
+            revoked = ApiToken.objects.filter(user_id__in=accounts, state="active").update(
+                state="revoked")
+        ModerationEvent.objects.create(
+            id=str(uuid.uuid4()), actor_user_id=principal_id,
+            principal_user_id=principal_id,
+            action="suspend" if suspend else "reinstate",
+            target="user:" + principal_id, reason=str(reason or ""),
+            operator_user_id=operator, created_at=now)
+    return accounts, revoked

@@ -52,6 +52,10 @@ jobs:
         run: python -m unittest tests.test_migration_0006 -v
       - name: Responsibility wiring (principal, suspension)
         run: python -m unittest tests.test_responsibility -v
+      - name: Machine tokens and the moderation commands
+        run: python -m unittest tests.test_tokens -v
+      - name: Bearer tokens over HTTP
+        run: python -m unittest tests.test_tokens_http -v
       - name: Database tuning (indexes, pragmas, batching, maintenance)
         run: python -m unittest tests.test_db_tuning -v
       - name: Search over galaxies and public spaces

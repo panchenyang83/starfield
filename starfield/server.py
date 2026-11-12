@@ -95,7 +95,8 @@ class StarfieldHandler(WSGIRequestHandler):
     # value (403 origin, 415 content type, 400 length) so a smuggled second
     # Origin/Content-Length cannot reach the application.  WSGI collapses
     # repeated headers into one environ value, so the count is recorded here.
-    DUPLICATE_HEADERS = ("Origin", "Content-Type", "Content-Length", "Transfer-Encoding")
+    DUPLICATE_HEADERS = ("Origin", "Content-Type", "Content-Length", "Transfer-Encoding",
+                         "Authorization")
 
     def get_environ(self):
         environ = super().get_environ()

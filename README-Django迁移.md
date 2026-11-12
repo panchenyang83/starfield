@@ -35,6 +35,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 17 | `feature/ux-mobile` | 入场上手：俯冲方向改为「相机→被点的星」、落点改按新星系自身取景（`frameSystem`/`panelBias`，桌面让出 338px 侧栏）、落地后刚体归零不跳帧、标签阈值随系统尺寸放大；手机端星系页头部压成单行、信息卡改成可收起的底部 sheet、触控目标 44/48/54px；俯冲收敛（停 15 单位、40° 视场、遮罩 0.42、两端缓动，换场景那帧无尺度跳变）与星名亚像素＋迟滞定位 | 已提交 PR |
 | 18 | `feature/responsibility` | P1a 责任骨架（PR 1）：`0006_responsibility` 给 `users`/`nodes`/`spaces` 加责任列并回填，新建 `account_bindings`/`api_tokens`/`moderation_events`/`reports` 四张表；O(1) `ADD COLUMN`，顺带修掉 0001/0002 重复声明索引导致的表重建崩溃 | 已提交 PR |
 | 18b | `feature/responsibility` | P1a 责任接线（PR 2）：写路径记录 principal（`nodes`/`spaces` 的 `responsible_user_id`）；停用只拦写不拦读且连坐其 agent；会话缓存带责任字段并把键前缀升到 `sess2:` | 已提交 PR |
+| 18c | `feature/responsibility-tokens` | P1a 令牌与处置（PR 3）：`api/tokens.py` 与 Bearer 认证（`read`/`write` 作用域、Cookie 优先、Bearer 免 CSRF/Origin）；`suspend_account`/`issue_token`/`revoke_token` 三个命令与 `moderation_events` 审计；停用即吊销该人及其 agent 的全部令牌 | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -61,12 +62,16 @@ api/http.py                      请求信封校验与 JSON 响应
 api/security.py                  scrypt、会话令牌、CSRF 派生（与旧库通用）
 api/service.py                   账号、会话、星图存取
 api/responsibility.py            actor / principal：写路径的答责人，停用判定
+api/tokens.py                    机器令牌：签发、校验（sha256）、作用域、吊销
 api/spaces.py                    空间树与可见性
 api/search.py                    公开搜索：星系摘要 + 可见空间（递归 CTE 判可见）
 api/gallery.py                   公开作品流：可见空间里最近的四类内容
 api/edges.py                     显式引用边：列出、添加、移除；可见性沿用 spaces.allowed
 api/demo_notes.py                示例阅读笔记（生成无外链的独立 HTML 页）
 api/management/commands/seed_demo.py  把示例书房写进数据库（幂等，--reset 重建）
+api/management/commands/issue_token.py   签发 Bearer 令牌（明文只打印一次）
+api/management/commands/revoke_token.py  按令牌或按账号吊销
+api/management/commands/suspend_account.py  停用/恢复一个 principal（连坐其 agent，写审计）
 api/files.py                     分片上传、磁盘配额、文件读取
 api/deletion.py                  删除预览与级联删除
 api/views.py                     路由与响应，含静态预览、并发闸门与超时
@@ -104,7 +109,8 @@ deploy/redis-starfield.{service,conf}      独立 Redis 实例（127.0.0.1:6380�
 deploy/journald-starfield.conf            journal 上限与速率（访问日志不丢事故行）
 deploy/fail2ban/filter.d/starfield-*.conf  429 洪泛与 401 撞库的匹配规则
 deploy/fail2ban/jail.d/starfield.conf      两个 jail 的阈值与封禁时长（只封 http/https）
-deploy/nginx-realip.conf                  Cloudflare 回源的真实 IP 片段（仅文档，未启用）deploy/RUNBOOK.md                         一页运维手册：体检、症状处置、恢复、回滚
+deploy/nginx-realip.conf                  Cloudflare 回源的真实 IP 片段（仅文档，未启用）
+deploy/RUNBOOK.md                         一页运维手册：体检、症状处置、恢复、回滚
 backend/                         旧实现，阶段 3 之后仍可用于回滚
 ```
 
@@ -169,7 +175,44 @@ Django 自己的 `django_migrations` 记录表。切换前请先备份 `/var/lib
   旧前缀键会自行过期。
 * 改密码不受停用影响：账号被盗时当事人仍需要能改密码。
 
-未做（PR 3）：`/api/tokens` 机器令牌、`moderate` 管理命令与举报/处置流程。
+### 机器令牌与处置（阶段 18c）
+
+浏览器用 Cookie + CSRF；**脚本与 CLI 用 Bearer 令牌**，两条路互不回退：
+
+```console
+$ python manage.py issue_token alice --scopes read,write --days 90
+token   sf_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
+id      6f1c...
+scopes  read write
+expires 2027-02-10T09:00:00Z
+
+$ curl -H "Authorization: Bearer sf_..." https://star.wmmath.xin/api/session
+$ curl -X PUT -H "Authorization: Bearer sf_..." -H "Content-Type: application/json" \
+    --data @node.json https://star.wmmath.xin/api/me/node
+```
+
+- 明文只在签发那一秒出现一次；库里只有 `sha256`。`api_tokens` 每行带
+  `scopes`（空格分隔）、`state`、`expires_at`、`last_used_at`（每小时最多写一次，
+  避免读变成写风暴）。
+- 作用域：`read` 覆盖 `GET /api/session`、`/api/nodes*`、空间读与下载；
+  `write` 覆盖所有写路由。缺权限是 `403 {"code":"scope"}`，令牌本身无效/吊销/过期是
+  `401 {"code":"token"}`。
+- **Bearer 不要求 `Origin` 与 `X-CSRF-Token`**：CSRF 攻击依赖浏览器自动附带凭证，
+  而 `Authorization` 头不会被跨站表单带上，跨站请求还会先触发 preflight。反过来，
+  Cookie 请求的规则一条没放松（缺 CSRF 头仍是 403 csrf）。
+- Cookie 优先：带 Cookie 的请求即使同时带令牌也按 Cookie 认人。一个**格式合法但查不到**
+  的 Cookie 不会回退到令牌——浏览器登出后就是匿名，而不是“悄悄变成令牌用户”。
+  格式畸形的 Cookie 值才当作没带。
+- `POST /api/auth/password` 与 `/api/auth/logout` 只接受浏览器会话：令牌不能改密，
+  也不能替别人登出（`403 {"code":"session"}`）。
+- 处置：`python manage.py suspend_account <用户名> --reason "..." [--operator 你的名字]`
+  按 principal 生效（传 agent 用户名会解析到它的主人），停用即吊销该人及其所有 agent 的
+  活跃令牌；`--reinstate` 恢复。每次处置写一行 `moderation_events`
+  （`suspend`/`reinstate`/`revoke-token`，带原因、操作者与时间）。
+- `python manage.py revoke_token --token sf_...` 或 `--username alice` 吊销单个/整账号；
+  已吊销的再吊销会报“no token matches that value”，不会假装成功。
+- 同一请求带两条 `Authorization` 头按重复信封头处理（`400 invalid_body`）。
+- 未做（后续 PR）：`/api/reports` 举报入口、处置的 Web UI 与通知。
 
 ## SECRET_KEY
 
@@ -369,11 +412,13 @@ Python 3.10+ 与 `pip install -r requirements.txt`：`Django`、`gunicorn`、`re
 
 | 键 | 内容 | TTL | 失效方式 |
 | --- | --- | --- | --- |
-| `sess:<token_hash>` | `id` / `username` / `password_hash` / `expires` | 15s | 删除会话前先写墓碑 `dead:<token_hash>`（60s） |
+| `sess2:<token_hash>` | `id` / `username` / `password_hash` / `primary_user_id` / `status` / `account_kind` / `expires` | 15s | 删除会话前先写墓碑 `dead:<token_hash>`（60s） |
 | `node:<user_id>` | `generation` + 整棵星图 JSON | 30s | 写入方提交后 `INCR` 代际计数器 |
 | `dead:<token_hash>` | `1` | 60s | 过期即失效 |
 
-- **会话**：命中后返回一个只读的 `User` 实例（调用方只读 id/username/password_hash）。
+- **会话**：命中后返回一个只读的 `User` 实例（调用方只读 id/username/password_hash；
+  责任字段走同一份条目，见阶段 18b）。键前缀从 `sess:` 升到 `sess2:`，旧条目读作
+  未命中，不会被当成“没有责任字段的用户”；Redis 里残留的旧前缀键会自行过期。
   去重读取 `dead:` 两次——命中时一次、写入前一次——所以“读到旧行的读者”不会在登出
   之后又把会话写回缓存；墓碑 TTL 大于条目 TTL，遮罩一定活得比被遮罩的条目久。
   登出、改密（作废全部会话）、登录时裁剪旧会话，都会先打墓碑再删行。
@@ -1014,6 +1059,21 @@ starfield-maintain.timer`。
   生产 `STARFIELD_ORIGIN`，验证命令行参数仍然生效：开发源能注册（201、Cookie 是
   `starfield_session=` 而不是 `__Host-`、不带 `Secure`）、缺 `Origin` 仍是 403
   origin、`/tools` 面板在开发模式下 200。
+- `tests/test_responsibility.py`：责任接线（阶段 18b）——本人写入记录的答责人是自己、
+  agent 写入记录的是它的人、停用拦写不拦读、停用主人连坐 agent、agent 自己的 `status`
+  单独不生效、匿名写仍是 `401 session`；会话缓存带责任字段后停用 15 秒内即生效。
+- `tests/test_tokens.py`：令牌与处置（阶段 18c）——库里只存 `sha256`、
+  `authenticate` 对正常/未知/畸形/吊销/过期令牌的判定、按令牌与按账号吊销的计数、
+  `issue_token`/`revoke_token` 两个命令（明文只出现一次、未知作用域与未知账号报错、
+  重复吊销报错）、停用连坐吊销全部令牌且 `moderation_events` 按 suspend→reinstate 落序、
+  `suspend_account` 传 agent 用户名会解析到 principal 再执行。
+- `tests/test_tokens_http.py`：Bearer 走**真 HTTP**（在 `test_accounts` 契约之上）——
+  无 `Origin`/无 CSRF 也能读会话与保存星图且 `responsible_user_id` 记在本人、
+  `read` 令牌写 403 scope、`write` 令牌读 403 scope、吊销/过期 401 token、
+  畸形与重复 `Authorization` 头分别 401 与 400、Cookie 仍要 CSRF、Cookie 优先于令牌、
+  合法但过期的 Cookie 不回退令牌（PUT 401 session）而畸形 Cookie 值被忽略、
+  停用后 agent 旧令牌 401 且新令牌写 403 suspended 读 200、
+  改密与登出用 Bearer 一律 403 session。
 - `tests/test_search_django.py`：公开搜索的六条契约——空/全空格/超长 400、匿名能搜到公开
   星系、公开空间命中而私有空间与「私有链下的公开空间」都不命中、正文命中、`LIKE` 转义、
   非 GET 405。
