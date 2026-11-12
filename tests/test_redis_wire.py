@@ -165,14 +165,14 @@ class WireCase(unittest.TestCase):
         crashed.release(second)
 
     def test_the_cache_round_trips_through_the_socket(self):
-        cache.store("sess:wire", {"id": "u1", "username": "tester_1", "expires": 99})
-        self.assertEqual(cache.load("sess:wire")["username"], "tester_1")
+        cache.store("sess2:wire", {"id": "u1", "username": "tester_1", "expires": 99})
+        self.assertEqual(cache.load("sess2:wire")["username"], "tester_1")
         cache.bump("node:u1")
         cache.bump("node:u1")
         self.assertEqual(cache.generation("node:u1"), 2)
-        cache.mark_dead("sess:wire")
-        self.assertTrue(cache.is_dead("sess:wire"))
-        self.assertTrue(cache.get("sess:wire"))
+        cache.mark_dead("sess2:wire")
+        self.assertTrue(cache.is_dead("sess2:wire"))
+        self.assertTrue(cache.get("sess2:wire"))
 
     def test_a_closed_port_degrades_instead_of_raising(self):
         from redis import Redis

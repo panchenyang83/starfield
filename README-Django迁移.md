@@ -34,6 +34,7 @@ CI run 39936249532 的 checks 与 django 两个 job 全绿。`backend/` 旧实�
 | 16 | `feature/stability` | 稳定性加固：容量单一来源（闸门槽数与 workers×threads 对齐）、探针不排队、uptime 改探就绪、备份的空间与体积守护、FTS5 trigram 搜索索引（老 SQLite 自动跳过）、缓存 TTL 抖动、下载限速与 `MemoryHigh`、前端重试加抖动 | 已提交 PR |
 | 17 | `feature/ux-mobile` | 入场上手：俯冲方向改为「相机→被点的星」、落点改按新星系自身取景（`frameSystem`/`panelBias`，桌面让出 338px 侧栏）、落地后刚体归零不跳帧、标签阈值随系统尺寸放大；手机端星系页头部压成单行、信息卡改成可收起的底部 sheet、触控目标 44/48/54px；俯冲收敛（停 15 单位、40° 视场、遮罩 0.42、两端缓动，换场景那帧无尺度跳变）与星名亚像素＋迟滞定位 | 已提交 PR |
 | 18 | `feature/responsibility` | P1a 责任骨架（PR 1）：`0006_responsibility` 给 `users`/`nodes`/`spaces` 加责任列并回填，新建 `account_bindings`/`api_tokens`/`moderation_events`/`reports` 四张表；O(1) `ADD COLUMN`，顺带修掉 0001/0002 重复声明索引导致的表重建崩溃 | 已提交 PR |
+| 18b | `feature/responsibility` | P1a 责任接线（PR 2）：写路径记录 principal（`nodes`/`spaces` 的 `responsible_user_id`）；停用只拦写不拦读且连坐其 agent；会话缓存带责任字段并把键前缀升到 `sess2:` | 已提交 PR |
 
 `backend/` 旧实现保留在原处，**没有被删除**：它仍是线上正在运行的服务，也是
 契约测试的第一实现。切换只需要把 systemd 指向新单元，回滚同样只是一条命令。
@@ -59,6 +60,7 @@ api/models.py                    9 张表（表名、列名与旧库一致）
 api/http.py                      请求信封校验与 JSON 响应
 api/security.py                  scrypt、会话令牌、CSRF 派生（与旧库通用）
 api/service.py                   账号、会话、星图存取
+api/responsibility.py            actor / principal：写路径的答责人，停用判定
 api/spaces.py                    空间树与可见性
 api/search.py                    公开搜索：星系摘要 + 可见空间（递归 CTE 判可见）
 api/gallery.py                   公开作品流：可见空间里最近的四类内容
@@ -149,6 +151,25 @@ Django 自己的 `django_migrations` 记录表。切换前请先备份 `/var/lib
 `ALTER TABLE ... ADD COLUMN ... NOT NULL DEFAULT`，O(1)、不重建表）、建四张新表，并把
 现有内容回填成各自的 owner。迁移前请务必先 `deploy/backup.sh`；它可逆
 （`migrate api 0005` 会删列删表），但回填数据本身不会复原。
+
+### 责任归属（阶段 18b）
+
+写路径记录的是 **principal**（答责人），不是 **actor**（当前登录者）：普通账号
+两者相同，agent 账号的 `primary_user_id` 指向它的主人。`api/responsibility.py`
+是唯一来源：
+
+* `save_node()` 写 `nodes.responsible_user_id`；`spaces.root()/create()/update()`
+  写 `spaces.responsible_user_id`（空间更新会顺手修复 0006 之前写入的 NULL 行）。
+* 停用（`users.status = 'suspended'`）只拦写：`PUT /api/me/node`、空间/上传/删除等
+  写路由返回 `403 {"code":"suspended"}`，读接口（`/api/session`、`/api/nodes*`）照常。
+  停用一个人会连坐它的 agent——agent 发布的内容由那个人负责。
+* 停用判定**直接读库**，不信会话缓存：否则处置要等 `SESSION_TTL`（15 秒）后才生效。
+* 会话缓存条目新增 `primary_user_id`/`status`/`account_kind`，键前缀从 `sess:`
+  升到 `sess2:`，旧条目读作未命中，不会被当成“没有责任字段的用户”；Redis 里残留的
+  旧前缀键会自行过期。
+* 改密码不受停用影响：账号被盗时当事人仍需要能改密码。
+
+未做（PR 3）：`/api/tokens` 机器令牌、`moderate` 管理命令与举报/处置流程。
 
 ## SECRET_KEY
 
