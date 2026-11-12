@@ -56,6 +56,8 @@ jobs:
         run: python -m unittest tests.test_tokens -v
       - name: Bearer tokens over HTTP
         run: python -m unittest tests.test_tokens_http -v
+      - name: Community reports and the moderation queue
+        run: python -m unittest tests.test_reports -v
       - name: Database tuning (indexes, pragmas, batching, maintenance)
         run: python -m unittest tests.test_db_tuning -v
       - name: Search over galaxies and public spaces
@@ -70,6 +72,8 @@ jobs:
         run: python -m unittest tests.test_seed_demo -v
       - name: Deployment unit
         run: python -m unittest tests.test_deploy_unit -v
+      - name: Deployment self-check kit
+        run: python -m unittest tests.test_deploy_kit -v
       - name: Runtime baselines and the doctor
         run: |
           python -m unittest tests.test_runtime_doctor -v

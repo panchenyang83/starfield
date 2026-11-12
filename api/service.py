@@ -17,7 +17,7 @@ from starfield import cache
 
 from . import limits
 from .models import (ApiToken, DeletedNode, ModerationEvent, Node, RateLimit,
-                     Session, Space, User)
+                     Report, Session, Space, User)
 from .responsibility import responsible_id as responsible_user_id
 from .security import APIError, SESSION_SECONDS, new_token
 from .validation import canonical_node, summary
@@ -397,4 +397,10 @@ def suspend_principal(principal_id, reason="", operator=None, suspend=True):
             action="suspend" if suspend else "reinstate",
             target="user:" + principal_id, reason=str(reason or ""),
             operator_user_id=operator, created_at=now)
+        if suspend:
+            # Reports about the suspended accounts are settled by the action
+            # itself: the queue keeps no duplicates for an already-handled case.
+            Report.objects.filter(target_type="user", target_id__in=accounts,
+                                  state="open").update(
+                state="resolved", resolution="suspended", resolved_at=now)
     return accounts, revoked
