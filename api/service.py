@@ -17,12 +17,18 @@ from starfield import cache
 
 from . import limits
 from .models import DeletedNode, Node, RateLimit, Session, Space, User
+from .responsibility import responsible_id as responsible_user_id
 from .security import APIError, SESSION_SECONDS, new_token
 from .validation import canonical_node, summary
 
 
 def public_user(user):
     return {"id": user.id, "username": user.username} if user else None
+
+
+# Bumped when the cached session grew responsibility fields: an entry written
+# by the previous release must read as a miss, not as a user without them.
+SESSION_KEY = "sess2:"
 
 
 def session_user(token):
@@ -36,20 +42,26 @@ def session_user(token):
     # that cached the row a moment before the delete committed.
     if cache.is_dead(digest):
         return None
-    entry = cache.load("sess:" + digest)
+    entry = cache.load(SESSION_KEY + digest)
     if entry and entry.get("expires", 0) > now:
-        # Detached instance: callers only read these three attributes.
+        # Detached instance: callers read these attributes and nothing else.
         return User(id=entry["id"], username=entry["username"],
-                    password_hash=entry["password_hash"])
+                    password_hash=entry["password_hash"],
+                    primary_user_id=entry.get("primary_user_id"),
+                    status=entry.get("status", "active"),
+                    account_kind=entry.get("account_kind", "human"))
     row = (Session.objects.filter(token_hash=digest, expires_at__gt=now)
            .select_related("user").first())
     if row is None:
         return None
     user = row.user
     if not cache.is_dead(digest):
-        cache.store("sess:" + digest, {"id": user.id, "username": user.username,
-                                       "password_hash": user.password_hash,
-                                       "expires": row.expires_at},
+        cache.store(SESSION_KEY + digest,
+                    {"id": user.id, "username": user.username,
+                     "password_hash": user.password_hash,
+                     "primary_user_id": user.primary_user_id,
+                     "status": user.status, "account_kind": user.account_kind,
+                     "expires": row.expires_at},
                     ttl=cache.SESSION_TTL)
     return user
 
@@ -58,7 +70,10 @@ def current_user(token):
     user = session_user(token)
     if user is None:
         return None
-    return {"id": user.id, "username": user.username, "password_hash": user.password_hash}
+    return {"id": user.id, "username": user.username,
+            "password_hash": user.password_hash,
+            "primary_user_id": user.primary_user_id,
+            "status": user.status, "account_kind": user.account_kind}
 
 
 def node_data(user_id):
@@ -170,11 +185,14 @@ def save_node(token, node, revision):
         deleted = DeletedNode.objects.filter(user_id=user.id).values_list("revision", flat=True).first()
         base = row if row is not None else (deleted if deleted is not None else 0)
         output = canonical_node(node, {"id": user.id, "username": user.username}, base + 1)
+        # The row records who answers for the content, which is the principal
+        # rather than the actor: an agent's writes belong to its owner.
         Node.objects.update_or_create(
             user_id=user.id,
             defaults={"node_id": output["id"], "revision": output["revision"],
                       "data": json.dumps(output, ensure_ascii=False),
                       "summary_data": json.dumps(summary(output), ensure_ascii=False),
+                      "responsible_user_id": responsible_user_id(user),
                       "updated_at": int(time.time())})
     # Bump after the commit: a reader that saw the old row must not be able to
     # publish it under the new generation.

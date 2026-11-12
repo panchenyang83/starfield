@@ -44,7 +44,7 @@ django.setup()
 
 from django.db import connections  # noqa: E402
 
-from api import views  # noqa: E402
+from api import service, views  # noqa: E402
 from api.security import token_hash  # noqa: E402
 from starfield import cache, gate, testing  # noqa: E402
 from tests import test_accounts  # noqa: E402
@@ -86,7 +86,7 @@ class CacheHTTPTests(test_accounts.AccountHTTPTests):
         return token_hash(self.cookie.split("=", 1)[1])
 
     def session_cache_key(self):
-        return cache.PREFIX + "sess:" + self.session_digest()
+        return cache.PREFIX + service.SESSION_KEY + self.session_digest()
 
     def node_cache_key(self, user_id):
         return cache.PREFIX + "node:" + str(user_id)

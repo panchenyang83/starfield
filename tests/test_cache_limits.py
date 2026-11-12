@@ -202,6 +202,32 @@ class SessionCacheTests(DatabaseCase):
         cache.reset()
         self.assertIsNone(service.session_user(token))
 
+    def test_the_session_entry_carries_the_principal_fields(self):
+        """A cached session must answer the same responsibility questions."""
+        from api import responsibility
+        from api.security import token_hash
+
+        token, user_id = self.account()
+        self.assertIsNotNone(service.session_user(token))
+        entry = cache.load(service.SESSION_KEY + token_hash(token))
+        self.assertEqual(entry["id"], user_id)
+        self.assertEqual(entry["status"], "active")
+        self.assertEqual(entry["account_kind"], "human")
+        self.assertIsNone(entry["primary_user_id"])
+        # The previous release wrote "sess:" and knew nothing about these
+        # fields; an entry from it must read as a miss, not as a user
+        # without a principal.
+        self.assertIsNone(cache.load("sess:" + token_hash(token)))
+
+        User.objects.filter(id=user_id).update(status="suspended")
+        Session.objects.all().delete()
+        stale = service.session_user(token)  # still served from the cache
+        self.assertIsNotNone(stale)
+        self.assertEqual(stale.status, "active")
+        # The gate deliberately reads the row, so the suspension already
+        # applies even though the cached copy is fifteen seconds behind.
+        self.assertTrue(responsibility.is_suspended(stale))
+
     def test_logout_wins_over_a_cached_entry(self):
         token, _user = self.account()
         self.assertIsNotNone(service.session_user(token))
@@ -219,7 +245,7 @@ class SessionCacheTests(DatabaseCase):
         # The row still exists: this is exactly the window a logout races with.
         self.assertTrue(Session.objects.filter(token_hash=digest).exists())
         self.assertIsNone(service.session_user(token))
-        self.assertIsNone(cache.load("sess:" + digest))
+        self.assertIsNone(cache.load(service.SESSION_KEY + digest))
 
     def test_changing_the_password_retires_every_old_session(self):
         token, user_id = self.account()

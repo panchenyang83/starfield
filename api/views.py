@@ -22,6 +22,7 @@ from . import edges as edge_service
 from . import files as file_service
 from . import gallery as gallery_service
 from . import readiness
+from . import responsibility
 from . import search as search_service
 from . import service
 from . import spaces as spaces_service
@@ -131,6 +132,8 @@ def change_password(request):
 
 def save_node(request):
     data, (token, user) = read_body(request, MAX_BODY, authorize=True)
+    # A suspension blocks writes only; reading the map stays available.
+    responsibility.ensure_writer(user)
     revision = data.get("revision")
     if ("revision" not in data or
             (revision is not None and
@@ -264,13 +267,18 @@ def spaces_dispatch(request, target):
         raise APIError(405, "space", "不支持此操作。")
     data, _authorized = read_body(request, SPACES_BODY, authorize=True)
     token, user = _authorized
+    responsibility.ensure_writer(user)
     owner = user["id"]
+    # What the row records as answerable: the principal, not the actor.
+    answerable = responsibility.responsible_id(user)
     limit(request, "save", owner)
     if (len(parts) == 3 and parts[0] == "spaces" and SID.fullmatch(parts[1])
             and parts[2] == "children" and method == "POST"):
-        return json_response(201, {"space": spaces_service.create(owner, parts[1], data)})
+        return json_response(201, {"space": spaces_service.create(owner, parts[1], data,
+                                                                    answerable)})
     if len(parts) == 2 and parts[0] == "spaces" and SID.fullmatch(parts[1]) and method == "PUT":
-        return json_response(200, {"space": spaces_service.update(owner, parts[1], data)})
+        return json_response(200, {"space": spaces_service.update(owner, parts[1], data,
+                                                                    answerable)})
     if (len(parts) == 3 and parts[0] == "spaces" and SID.fullmatch(parts[1])
             and parts[2] == "uploads" and method == "POST"):
         return json_response(201, {"upload": files.start(owner, parts[1], data)})
