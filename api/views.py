@@ -26,9 +26,10 @@ from . import responsibility
 from . import search as search_service
 from . import service
 from . import spaces as spaces_service
-from .http import (AUTH_BODY, MAX_BODY, SITE, bearer, duplicates, error_response,
-                   json_response, limit, limit_read, read_body, require_session,
-                   session_body, session_cookie)
+from . import tokens
+from .http import (AUTH_BODY, MAX_BODY, SITE, duplicates, error_response,
+                   json_response, limit, limit_read, optional_identity, read_body,
+                   require_session, session_body, session_cookie, session_token)
 from .security import APIError, hash_password, password, username, verify_password
 
 from starfield import gate
@@ -114,12 +115,16 @@ def login(request):
 
 def logout(request):
     data, (token, _user) = read_body(request, AUTH_BODY, authorize=True)
+    if token is None:
+        raise APIError(403, "session", "该操作需要浏览器会话。")
     service.logout(token)
     return json_response(200, {"ok": True}, cookie=session_cookie(""))
 
 
 def change_password(request):
     data, (token, user) = read_body(request, AUTH_BODY, authorize=True)
+    if token is None:
+        raise APIError(403, "session", "该操作需要浏览器会话。")
     old = password(data.get("currentPassword"))
     new = password(data.get("newPassword"))
     limit(request, "password", user["id"])
@@ -142,7 +147,7 @@ def save_node(request):
         raise APIError(400, "invalid_revision", "星系版本无效，请刷新后重试。")
     node = validate_node(data.get("node"))
     limit(request, "save", user["id"])
-    return json_response(200, {"node": service.save_node(token, node, revision)})
+    return json_response(200, {"node": service.save_node(user, node, revision)})
 
 
 def health(request):
@@ -164,12 +169,20 @@ def readyz(request):
 
 
 def session(request):
-    return json_response(200, session_body(bearer(request)))
+    token = session_token(request)
+    if token:
+        return json_response(200, session_body(token))
+    user = optional_identity(request)
+    if user is None:
+        return json_response(200, {"user": None, "csrfToken": None, "node": None})
+    # A token client has no CSRF secret: it never sends one, and the header it
+    # does send cannot be forged by a cross-site page.
+    return json_response(200, {"user": service.public_user(user), "csrfToken": None,
+                               "node": service.node_data(user["id"])})
 
 
 def _viewer(request):
-    token = bearer(request)
-    user = service.current_user(token) if token else None
+    user = optional_identity(request)
     return user["id"] if user else None
 
 
@@ -218,7 +231,7 @@ def chunk_request(request):
     repeated = duplicates(request)
     if "Origin" in repeated or request.META.get("HTTP_ORIGIN") != SITE.origin:
         raise APIError(403, "origin", "请求来源无效。")
-    token, user = require_session(request)
+    token, user = require_session(request, tokens.WRITE)
     if request.META.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
         raise APIError(403, "origin", "请求来源无效。")
     if "Content-Type" in repeated or request.META.get("CONTENT_TYPE") != "application/octet-stream":

@@ -14,6 +14,8 @@ import re
 from django.http import HttpResponse
 
 from . import limits as limiter
+from . import service
+from . import tokens
 from .security import APIError, SESSION_SECONDS, TOKEN, csrf_token, token_hash
 from .service import apply_rate_limit, current_user, session_state
 
@@ -61,20 +63,61 @@ def error_response(error):
     return json_response(error.status, {"error": error.message, "code": error.code}, headers=headers)
 
 
-def bearer(request):
+def session_token(request):
+    """The browser session cookie, if it has the right shape."""
     token = request.COOKIES.get(SITE.cookie_name)
     return token if token and TOKEN.fullmatch(token) else None
 
 
-def require_session(request):
-    token = bearer(request)
-    user = current_user(token) if token else None
+def require_session(request, scope=tokens.READ):
+    """Authenticate a request: browser cookie first, then a bearer token.
+
+    The cookie path keeps the CSRF header requirement unchanged.  A bearer
+    request needs none: an Authorization header is not something a cross-site
+    page can attach without a CORS preflight this deployment never answers.
+    """
+    token = session_token(request)
+    if token:
+        user = current_user(token)
+        if user is None:
+            raise APIError(401, "session", "请先登录。")
+        csrf = request.META.get("HTTP_X_CSRF_TOKEN", "")
+        if not csrf.isascii() or not hmac.compare_digest(csrf_token(token), csrf):
+            raise APIError(403, "csrf", "页面验证已失效，请刷新后重试。")
+        return token, user
+    raw = tokens_from_header(request)
+    if raw:
+        user, granted = tokens.authenticate(raw)
+        if user is None:
+            raise APIError(401, "token", "登录凭证无效，请重新登录。")
+        if scope not in granted:
+            raise APIError(403, "scope", "该令牌没有这项权限。")
+        return None, service.user_dict(user)
+    raise APIError(401, "session", "请先登录。")
+
+
+def tokens_from_header(request):
+    """The bearer token in Authorization, or None; malformed means 401."""
+    if "Authorization" in duplicates(request):
+        raise APIError(400, "invalid_body", "请求格式不正确。")
+    header = request.META.get("HTTP_AUTHORIZATION")
+    return tokens.parse_authorization(header) if header else None
+
+
+def optional_identity(request, scope=tokens.READ):
+    """The viewer for a public endpoint: None when anonymous, 403 on bad scope."""
+    token = session_token(request)
+    if token:
+        return current_user(token)
+    raw = tokens_from_header(request)
+    if not raw:
+        return None
+    user, granted = tokens.authenticate(raw)
     if user is None:
-        raise APIError(401, "session", "请先登录。")
-    csrf = request.META.get("HTTP_X_CSRF_TOKEN", "")
-    if not csrf.isascii() or not hmac.compare_digest(csrf_token(token), csrf):
-        raise APIError(403, "csrf", "页面验证已失效，请刷新后重试。")
-    return token, user
+        raise APIError(401, "token", "登录凭证无效，请重新登录。")
+    if scope not in granted:
+        raise APIError(403, "scope", "该令牌没有这项权限。")
+    return service.user_dict(user)
 
 
 def session_body(token):
@@ -197,12 +240,18 @@ def duplicates(request):
 def read_body(request, maximum=MAX_BODY, authorize=False):
     """Validate envelope, authenticate, then read and strictly parse JSON."""
     repeated = duplicates(request)
-    origin = request.META.get("HTTP_ORIGIN")
-    if "Origin" in repeated or origin != SITE.origin:
-        raise APIError(403, "origin", "请求来源无效，请从本站页面操作。")
-    site = request.META.get("HTTP_SEC_FETCH_SITE")
-    if site not in (None, "same-origin", "none"):
-        raise APIError(403, "origin", "请求来源无效。")
+    # A bearer client has no page behind it.  An Authorization header cannot be
+    # attached cross-site without a preflight this deployment never answers, so
+    # the Origin rule only guards the cookie flow; a request carrying both a
+    # cookie and a header still follows the cookie rules.
+    raw = tokens_from_header(request) if not session_token(request) else None
+    if raw is None:
+        origin = request.META.get("HTTP_ORIGIN")
+        if "Origin" in repeated or origin != SITE.origin:
+            raise APIError(403, "origin", "请求来源无效，请从本站页面操作。")
+        site = request.META.get("HTTP_SEC_FETCH_SITE")
+        if site not in (None, "same-origin", "none"):
+            raise APIError(403, "origin", "请求来源无效。")
     content_type = request.META.get("CONTENT_TYPE", "")
     if "Content-Type" in repeated or content_type.split(";", 1)[0].strip().lower() != "application/json":
         raise APIError(415, "content_type", "请使用 JSON 格式提交。")
@@ -218,7 +267,7 @@ def read_body(request, maximum=MAX_BODY, authorize=False):
         message = ("请求内容最多 12 MiB，请缩小 HTML 文件后重试。"
                    if maximum == MAX_BODY else "账号请求内容过大。")
         raise APIError(413, "body_too_large", message)
-    authorized = require_session(request) if authorize else None
+    authorized = require_session(request, tokens.WRITE) if authorize else None
     try:
         raw = request.read(length)
     except TimeoutError:
